@@ -9,18 +9,9 @@
 
 # music-tools
 
-A small toolkit for cleaning up a local music library, built for collections that come from
-YouTube downloads (`yt-dlp`), where cover art, artist pictures, lyrics and tags are usually
-missing or wrong. Every tool previews before it changes anything, runs on several threads, and
-reads one shared `config.toml`, so you set your music folder once.
+A small toolkit for cleaning up a local music library, built for collections that come from YouTube downloads (`yt-dlp`), where cover art, artist pictures, lyrics and tags are usually missing or wrong. One command, `mt`, fronts all of it. Every tool previews before it changes anything, runs on several threads, and reads one shared `config.toml`, so you set your music folder once.
 
-```bash
-./setup.sh                  # once: installs the packages and creates config.toml  (Windows: setup.bat)
-mt dir "/path/to/Music"     # point it at your library
-mt auto                     # looks at your library, shows what it found and asks what to do
-```
-
-Works on macOS, Linux and Windows 10/11. Windows differences are collected under "Setup" and "Windows, macOS and Linux" below.
+Works on macOS, Linux and Windows 10/11.
 
 <!-- datasheet:figure -->
 ## At a glance
@@ -28,14 +19,33 @@ Works on macOS, Linux and Windows 10/11. Windows differences are collected under
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset=".github/assets/diagram-dark.svg">
-    <img src=".github/assets/diagram-light.svg" alt="Block diagram: one command, five repair tools" width="100%">
+    <img src=".github/assets/diagram-light.svg" alt="Block diagram: one command, the everyday repair tools" width="100%">
   </picture>
 </p>
+
+| Characteristic | Detail |
+| --- | --- |
+| **Run** | `mt` opens a menu; `mt auto` looks at your library and asks what to do |
+| **Tools** | `covers`, `artists`, `lyrics`, `fix`, `identify`, `dupes`, `tidy`, `organize` and `check` |
+| **Safety** | Every tool previews first; `mt undo` reverses the last tidy and `mt identify --undo` the last identify run |
+| **Config** | One `config.toml` holds the music folder and every setting; command-line flags always override it |
+| **Requires** | Python 3.11 or newer, yt-dlp and the packages in `requirements.txt`, installed by `setup.sh` or `setup.bat` |
 <!-- /datasheet:figure -->
+
+## Quick start
+
+```bash
+./setup.sh                                  # once: installs the packages, creates config.toml (Windows: setup.bat)
+echo "alias mt='MUSIC_TOOLS_NAME=mt python3 $PWD/music-tools'" >> ~/.zshrc && source ~/.zshrc   # once: the `mt` command
+mt dir "/path/to/Music"                     # point it at your library
+mt auto                                     # looks at it, shows what it found, asks what to do
+```
+
+On Windows run `setup.bat` and use `mt.cmd` instead of the alias (see "The `mt` command"). Without any alias, `./music-tools` does the same as `mt`.
 
 ## Quick commands
 
-Set up the `mt` alias once (last section of "The `mt` command" below), then type these from anywhere.
+With the alias from the Quick start in place, type these from anywhere.
 
 | Type this | It does |
 |---|---|
@@ -54,6 +64,22 @@ The older names (`all`, `art`, `layout`, `stats`, ...) still work, and small sli
 of a command (`mt -clean`, `mt --tidy`) are ignored, and in flags `--dryrun`, `--dry_run` and `-n` all mean
 `--dry-run` (`-y` means `--yes`). A mistyped command gets a
 "Did you mean ...?".
+
+## Typical application
+
+```bash
+# 1. First visit: a one-screen health check, nothing is changed
+mt check
+
+# 2. A YouTube-ripped library, one step at a time, each one previewed first
+mt covers --dry-run
+mt artists --dry-run
+mt lyrics --dry-run
+
+# 3. Songs that arrived as track01.mp3: preview the matches, then write them
+mt identify --only-misnamed
+mt identify --only-misnamed --apply
+```
 
 ## What's in the box
 
@@ -79,7 +105,8 @@ of a command (`mt -clean`, `mt --tidy`) are ignored, and in flags `--dryrun`, `-
   `winget install yt-dlp.yt-dlp`) is used first.
 - [ffmpeg](https://ffmpeg.org/) (optional, only for `--convert-webm`): `brew install ffmpeg`,
   `winget install Gyan.FFmpeg` or `sudo apt install ffmpeg`.
-- Python packages from `requirements.txt`: `mutagen` (tags), `Pillow` (cover art), `tqdm` (progress bars).
+- Python packages from `requirements.txt`: `mutagen` (tags), `Pillow` (cover art), `tqdm` (progress bars) and
+  `shazamio` (song recognition for `mt identify` and `mt fix-names`, which needs the network).
   The setup script installs them.
 - Optional, for lyrics romanization: `cutlet` + `unidic-lite` (Japanese, about 250 MB), `pypinyin`
   (Chinese) and `korean-romanizer` (Korean). Without them that column is left out (and the tool says so);
@@ -165,27 +192,17 @@ mt folders add ~/Downloads/Music  # add one
 mt folders remove "Mixes"         # remove one
 mt set album_art.min_match 0.9    # change any setting
 mt missing                        # list songs without art
-mt covers                         # add missing art
-mt artists                        # find a picture for every artist
-mt lyrics                         # find and translate lyrics
-mt fix --only-severe --apply      # fix wrong tags
-mt fix FILE --set-artist NAME     # set the Artist tag by hand (then `mt organize` files it under that artist)
-mt dupes                          # find likely duplicate songs (which copy is best, which would go)
-mt dupes --delete --apply         # move the lower-quality copies to the Trash, then fix the kept songs' albums
-mt tidy                           # merge duplicate folders, delete junk (asks first)
-mt undo                           # reverse the last tidy
-mt organize                       # sort songs into Artist/Album for Jellyfin
-mt auto                           # everything, in the smart order
-mt check                          # one-screen library health check
 ```
+
+The tools themselves are in the table above, each with its own section below; `mt help COMMAND` lists every option of one command.
 
 To run it from anywhere as `mt`, add an alias to your shell (from the repo folder):
 
 ```bash
-echo "alias mt='python3 $PWD/music-tools'" >> ~/.zshrc && source ~/.zshrc
+echo "alias mt='MUSIC_TOOLS_NAME=mt python3 $PWD/music-tools'" >> ~/.zshrc && source ~/.zshrc
 ```
 
-After that every example in this README works as `mt <command>`. Without the alias use `./music-tools`.
+`MUSIC_TOOLS_NAME=mt` makes the help text say `mt` instead of `music-tools`. After that every example in this README works as `mt <command>`. Without the alias use `./music-tools`.
 
 On Windows the repo folder has an `mt.cmd`: add the folder to your `PATH` (Settings > System > About > Advanced
 system settings > Environment Variables), or in PowerShell make a shortcut for it once:
@@ -209,7 +226,7 @@ folders = ["YouTube", "Downloads/Mixes"]  # relative to music_dir, or absolute p
 ```
 
 Every option is explained in `config.example.toml`. You can also skip the config
-and pass folders directly: `python3 fix_album_art.py "/some/folder" "/other/folder"`.
+and pass folders directly: `mt covers "/some/folder" "/other/folder"`.
 Command-line flags always override the config. The config is looked up in this
 order: `--config PATH`, `$MUSIC_TOOLS_CONFIG`, `config.toml` next to the scripts,
 `%APPDATA%\music-tools\config.toml` (Windows only), `~/.config/music-tools/config.toml`.
@@ -251,45 +268,7 @@ The same commands work everywhere. What differs:
 
 ## Speed
 
-The slow parts (waiting on the network or the drive) run on several threads at
-once, so a big library isn't handled one song at a time. `workers` is how many
-(default 8, 1–64): change it for one run with `--workers N`, or for good with
-`mt set workers 16`.
-
-| Command | What runs in parallel |
-| --- | --- |
-| `mt art` | checking songs for art, YouTube searches and thumbnail downloads (`workers`); writing covers into files and converting `.webm` (up to 4) |
-| `mt artists` | reading artists from tags (`workers`); then two pools working at the same time, one searching Deezer / YouTube and one downloading pictures (`workers` each), so a slow download never holds up the next search; the parts of an `A & B` name are looked up side by side (up to 4); saving pictures (up to 4) |
-| `mt lyrics` | looking up and translating songs (`workers`); writing the lyrics files (up to 4) |
-| `mt tags` | reading and checking files (`workers`) |
-
-Writes are capped at 4 at a time so a slow drive isn't thrashed. Ctrl-C stops
-cleanly: work in progress finishes, nothing new starts.
-
-### Measured: `mt artists`
-
-58 artists (all on Deezer), real network, whole run from reading the songs to
-saving the pictures, in seconds (two runs each; lower is better). "Before" is
-the first version, where each worker searched *and* downloaded for one artist
-before starting the next; "after" is the current two-pool version.
-
-| `workers` | Before | After |
-| --- | --- | --- |
-| 2 | 71.6 · 71.8 | 29.6 · 31.9 |
-| 4 | 22.8 · 28.0 | 13.8 · 23.5 |
-| 8 (default) | 13.3 · 12.2 | 11.7 · 8.5 |
-
-- The gain is biggest with few workers (about 2.3× at 2), because a worker that
-  is busy downloading no longer stops searches. Timings vary from run to run
-  (the 4-worker "after" runs are 13.8 and 23.5), so read them as rough.
-- All six "after" runs found all 58 artists; one "before" run at 2 workers
-  missed one and reported it as not found.
-- Deezer answers about 8 searches a second (the tool keeps under Deezer's limit
-  of 50 per 5 seconds), so around 8 workers is where more threads stop helping:
-  in an earlier test of the "before" version, 16 workers took 8.3 s and 8 took 9.1 s,
-  and 1 worker took 52 s. 58 searches at 8 a second is a floor of about 7 s.
-- Artists Deezer doesn't have fall back to YouTube, which is throttled harder
-  (about 3 searches a second), so runs with many of those take longer.
+The slow parts (waiting on the network or the drive) run on several threads, so a big library isn't handled one song at a time. `workers` is how many (default 8, 1 to 64): change it for one run with `--workers N`, or for good with `mt set workers 16`. Writes are capped at 4 at a time so a slow drive isn't thrashed, and Ctrl-C finishes the files being written, then stops. Which command runs what in parallel, and measured timings for `mt artists`, are in [docs/SPEED.md](docs/SPEED.md).
 
 ## fix_album_art.py  (`mt covers`)
 
@@ -307,14 +286,14 @@ Filenames are normalized first, so yt-dlp's look-alike characters (`⧸`, `｜`,
 `？`) and macOS's decomposed Korean/Japanese names still match.
 
 ```bash
-python3 fix_album_art.py --list-missing      # just list songs without art
-python3 fix_album_art.py --dry-run           # find art, write nothing
-python3 fix_album_art.py                     # add art (folders from config)
-python3 fix_album_art.py --auto              # never ask; skip unsure songs
-python3 fix_album_art.py "song.flac" --url https://youtu.be/VIDEO_ID
-python3 fix_album_art.py "song.flac" --force # redo a song that already has art
-python3 fix_album_art.py --retry             # only the songs that failed last run
-python3 fix_album_art.py --convert-webm      # turn .webm into .opus so they can hold art
+mt covers --list-missing      # just list songs without art
+mt covers --dry-run           # find art, write nothing
+mt covers                     # add art (folders from config)
+mt covers --auto              # never ask; skip unsure songs
+mt covers "song.flac" --url https://youtu.be/VIDEO_ID
+mt covers "song.flac" --force # redo a song that already has art
+mt covers --retry             # only the songs that failed last run
+mt covers --convert-webm      # turn .webm into .opus so they can hold art
 ```
 
 At the end, every song that still has no art is listed with the reason, a
@@ -457,16 +436,38 @@ Title/Artist/Album from the filename, keeps a track number found in it
 release. It's a dry run unless you pass `--apply`.
 
 ```bash
-python3 fix_misidentified_tags.py                     # preview the whole library
-python3 fix_misidentified_tags.py --only-severe       # only clear mismatches
-python3 fix_misidentified_tags.py --only-severe --apply
-python3 fix_misidentified_tags.py "/path/to/Music/Some Artist/Live" --apply
-python3 fix_misidentified_tags.py --filter "boiler room" --apply
+mt fix                     # preview the whole library
+mt fix --only-severe       # only clear mismatches
+mt fix --only-severe --apply
+mt fix "/path/to/Music/Some Artist/Live" --apply
+mt fix --filter "boiler room" --apply
 ```
 
 `--only-severe` skips files where the tag is only a transliteration, a typo, or
 a subtitle away from the filename. Applying to the whole library without a
 filter asks for confirmation.
+
+## identify_music.py  (`mt identify`, `mt fix-names`)
+
+For songs with no usable tags or a name like `track01`, `unknown` or `03 - song (official video)`: it fingerprints the audio, asks Shazam what it is, and proposes proper tags and an `Artist - Title` filename. Two guards keep it from naming the wrong thing: the length of your file has to be within `tolerance_seconds` (default 6) of the catalogue song, so DJ sets and mixes are rejected, and the match has to reach `min_confidence` (default 0.8). It is a preview unless you pass `--apply`. `mt fix-names` is the same tool restricted to messy or unformatted filenames (`mt identify --fix-filenames`). The menu has it too, under "Tidy my files".
+
+```bash
+mt identify                              # preview matches for identify.folders
+mt identify "/path/to/Folder" --apply    # identify those songs, write tags and rename
+mt fix-names                             # preview: only messy or unformatted filenames
+mt identify --only-misnamed              # only generic names (track01, unknown, plain numbers)
+mt identify --all --min-confidence 0.9   # check every file, accept only strong matches
+mt identify --undo                       # put back what the latest run changed
+```
+
+| Option | Effect |
+| --- | --- |
+| `--rename` / `--no-rename` | rename files to `Artist - Title.ext`, or keep the names and change tags only |
+| `--no-tags` | rename only, leave the tags alone |
+| `--tolerance SECONDS`, `--min-confidence 0-1` | tighten or loosen the two guards (config: `[identify]`) |
+| `--clear-picard` / `--keep-picard-tags` | remove, or keep, leftover MusicBrainz / AcoustID tags on identified files |
+| `--no-cache`, `--refresh-cache` | skip the saved answers (`identify_cache.json`), or ask Shazam again |
+| `--report FILE`, `--workers N`, `--yes`, `--no-progress` | save a text report, set the number of parallel lookups, skip questions, hide the bar |
 
 ## find_duplicates.py  (`mt dupes`)
 
@@ -512,13 +513,13 @@ two different rules, so they can't be combined in one `mt dupes` run:
   put. `--no-fix-albums` skips this step.
 
 ```bash
-python3 find_duplicates.py                  # duplicates.folders from config.toml; keep/remove marks, changes nothing
-python3 find_duplicates.py "/some/folder"   # just this folder
-python3 find_duplicates.py --tolerance 1.5  # how close two lengths must be (seconds)
-python3 find_duplicates.py --report dupes.txt
-python3 find_duplicates.py --delete         # preview moving the lower-quality copies to the Trash
-python3 find_duplicates.py --delete --apply # do it (asks first), then fix the albums of the kept songs
-python3 find_duplicates.py --delete --apply --yes --no-fix-albums
+mt dupes                  # duplicates.folders from config.toml; keep/remove marks, changes nothing
+mt dupes "/some/folder"   # just this folder
+mt dupes --tolerance 1.5  # how close two lengths must be (seconds)
+mt dupes --report dupes.txt
+mt dupes --delete         # preview moving the lower-quality copies to the Trash
+mt dupes --delete --apply # do it (asks first), then fix the albums of the kept songs
+mt dupes --delete --apply --yes --no-fix-albums
 mt dupes --delete-strays                    # preview: which loose copies would go
 mt dupes --delete-strays --apply            # remove them (asks first; --yes skips the question)
 mt dupes --pick                             # tick the copies to remove yourself, in a list
@@ -591,7 +592,7 @@ The folders are the half of the job this tool does; players also read the **tags
   they are tagged that way.
 - A song whose **album tag spells the album differently from its folder** (`Timely` in a folder called
   `TIMELY!!`) is still shown by tag-based players as a second album, even though the folder is right. Merging
-  folders with `mt tidy` doesn't rewrite tags. Check with `mt tags` and fix the album tag, or retag in a tag editor.
+  folders with `mt tidy` doesn't rewrite tags. Check with `mt fix` and fix the album tag, or retag in a tag editor.
 - **Collaboration folders** (`A & B`, `A feat. B`, `A, B`) come from an `artist` tag that names several artists.
   Real groups look the same (`Earth, Wind & Fire`), so they are listed for you to review, never changed. Setting
   the `albumartist` tag to the main artist gives players one artist page.
@@ -684,11 +685,13 @@ folders; the tag check always covers the whole library, and also counts songs wi
 title or no artist tag.
 
 ```bash
-python3 library_stats.py
-python3 library_stats.py --list-untagged   # also list those songs (mt check --list-untagged)
+mt check
+mt check --list-untagged   # also list those songs
 ```
 
-## library_layout.py  (`mt tidy`)
+## library_layout.py  (`mt tidy`, `mt layout`)
+
+`mt tidy` is the everyday one-word version (it lists what it would do and asks first); `mt layout` takes the full set of options below.
 
 Checks how your library is laid out on disk (`Artist/Album/Track`) using folder names only; no
 tags are read. Run on its own it only **reports**:
@@ -722,6 +725,27 @@ de-duplicated files (junk files it deleted can't come back, they were junk). `--
 files into `lyrics.backup_dir` (mirroring the library, the layout `mt lyrics --restore-lrc` already
 reads), so set that first with `mt set lyrics.backup_dir "/some/folder/outside/the/library"`.
 
+## Absolute maximum ratings
+
+| Parameter | Limit |
+|---|---|
+| Python | 3.11 or newer |
+| `workers` | 1 to 64, default 8; writes are capped at 4 at a time |
+| Deezer lookups | about 8 searches a second (the tool stays under Deezer's 50 per 5 seconds), so more than about 8 workers stops helping |
+| YouTube lookups | about 3 searches a second |
+| Identify guards | 6 s length difference, 0.8 confidence (both configurable) |
+| Windows paths | 260 characters unless long paths are switched on |
+| Japanese romanization | about 250 MB for `cutlet` and `unidic-lite`, optional |
+| Files changed without `--apply` or a confirmation | 0 |
+
+## Errata
+
+* Without the optional romanization packages the lyrics romanization column is left out (the tool says so); Korean falls back to a smaller built-in table.
+* `--convert-webm` moves the original `.webm` to the Trash on macOS only; elsewhere it keeps it.
+* Tab-completing a path in the menu needs Python's `readline`, so it works on macOS and Linux but not on Windows.
+* Shazam can be wrong or have no match for rare tracks: that is what the preview, the two guards and `mt identify --undo` are for.
+* The older command names (`all`, `art`, `tags`, `stats`, `duplicates`, `layout`) still work, and small slips are forgiven (`mt --clean`, `--dryrun`, `-n`).
+
 ## Tests
 
 ```bash
@@ -741,3 +765,13 @@ change.
 ## License
 
 MIT — see [`LICENSE`](LICENSE).
+
+<!-- datasheet:footer -->
+---
+
+<p align="center">
+  <a href="https://github.com/S-k404/notion-better-export">&larr; U2 notion-better-export</a> &middot;
+  <a href="https://github.com/S-k404/S-k404">SK-404 index</a> &middot;
+  <a href="https://github.com/S-k404/better-vert">U4 better-vert &rarr;</a>
+</p>
+<!-- /datasheet:footer -->
