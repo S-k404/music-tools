@@ -485,6 +485,25 @@ class ToolSafetyTests(unittest.TestCase):
 
     KOREAN = [Line(1.0, "안녕"), Line(3.0, "사랑해"), Line(5.0, "안녕")]
 
+    def test_each_song_is_saved_as_it_arrives_so_stopping_keeps_them(self):
+        import threading
+        first, second = self.song("Artist - One.mp3"), self.song("Artist - Two.mp3")
+        saved, seen = threading.Event(), []
+
+        def fetch(artist, title, album="", duration=None):
+            if title == "Two":   # still being looked up: the first one must already be on disk
+                seen.append(saved.wait(5) and first.with_suffix(".html").is_file())
+            return lyrics_fetch.Lyrics([Line(l.time, l.text) for l in self.KOREAN], True, artist, title)
+
+        real = find_lyrics.save_job
+        self.addCleanup(setattr, find_lyrics, "save_job", real)
+        find_lyrics.save_job = lambda *a, **kw: (real(*a, **kw), saved.set())
+        find_lyrics.fetch = fetch
+        self.translator()
+        self.run_tool("--workers", "1")
+        self.assertEqual(seen, [True])
+        self.assertTrue(second.with_suffix(".html").is_file())
+
     def test_a_lrc_you_made_is_not_changed_without_asking(self):
         song = self.song()
         mine = "[00:01.00]안녕\n[00:03.00]사랑해\n"

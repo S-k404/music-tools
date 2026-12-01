@@ -1,5 +1,14 @@
 # Changelog
 
+## Fixed: more from a second pass over `mt`
+
+- `"8 Graves - RIP"` is read as the artist 8 Graves, not track 8 by Graves. Two digits are still a track number.
+- `lyrics` saves each song as soon as it is found, so stopping or crashing partway keeps them.
+- `identify --refresh-cache` no longer throws away the song lengths saved for other songs.
+- A match whose Apple id isn't in your country's store is looked up by name, so its length can still be checked.
+- The `identify` preview shows the album that will really be written, or the one that is kept.
+- New: `auto --no-identify` and `tags --no-identify`, to leave Shazam alone.
+
 ## Fixed: Shazam refusing most songs, and `mt` saying "done" when it had done nothing
 
 **Shazam (`mt identify`, `mt fix-names`, `mt organize`)**

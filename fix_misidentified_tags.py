@@ -204,11 +204,15 @@ def parse_filename(stem: str) -> Dict[str, Any]:
 
     # 1. Strip leading track number if present e.g. "01 - ", "01. ", "1. ", "01 "
     track_num = None
-    m_track = re.match(r"^(\d{1,3})(?:\s*[-–—\.]\s*|\s+)(.*)$", clean)
+    m_track = re.match(r"^(\d{1,3})(\s*[-–—\.]\s*|\s+)(.*)$", clean)
     working_name = clean
-    if m_track:
+    # "8 Graves - RIP", "100 gecs - money machine": the number belongs to the name when only a space follows it and
+    # "Artist - Title" comes after. Two digits are left as a track number, which is how albums are numbered (01, 10).
+    if m_track and not (not m_track.group(2).strip() and len(m_track.group(1)) != 2
+                        and not m_track.group(1).startswith("0")
+                        and re.search(r"\s[-–—]{1,2}\s", m_track.group(3))):
         track_num = m_track.group(1)
-        working_name = m_track.group(2).strip()
+        working_name = m_track.group(3).strip()
 
     # 2. Check for "Artist - Title" or "Artist | Title"
     dash_match = re.search(r"^(.*?)\s+(?:[-–—]{1,2}|[|｜])\s+(.*)$", working_name)
@@ -690,6 +694,7 @@ Examples:
                         help="careful mode: only true mismatches (skips CJK transliterations, typos, normal albums)")
     parser.add_argument("--missing-artists", action="store_true",
                         help="also work out the artist of songs with no Artist tag (filename, folder, then Shazam)")
+    parser.add_argument("--no-identify", action="store_true", help="with --missing-artists: don't ask Shazam")
     parser.add_argument("--workers", type=int, choices=range(1, 65), metavar="1-64",
                         help="files to process in parallel")
     parser.add_argument("--no-progress", action="store_true", help="hide the progress bar")
@@ -737,7 +742,7 @@ Examples:
     if args.missing_artists and not STOP.is_set():
         import recover_artists
         files = list(find_audio(paths, SUPPORTED_EXTENSIONS, opts["filter"]))
-        recover_artists.run(files, cfg, apply=not opts["dry_run"], identify=cfg["organize"]["identify_unknown"],
+        recover_artists.run(files, cfg, apply=not opts["dry_run"], identify=cfg["organize"]["identify_unknown"] and not args.no_identify,
                             workers=opts["workers"], quiet=opts["no_progress"])
 
 

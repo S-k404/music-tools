@@ -19,6 +19,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 import common
+import fix_misidentified_tags as tags
 import identify_music as ident
 import interactive
 import run_all
@@ -200,6 +201,11 @@ class ScanTests(unittest.TestCase):
         titles = {v["shazam"]["track"].get("title") for v in ident.load_identify_cache()["tracks"].values()}
         self.assertEqual(titles, {"Song"})
 
+    def test_refresh_keeps_what_was_saved_about_other_songs(self):
+        ident.save_identify_cache({"tracks": {}, "itunes": {"id:999": {"title": "Other"}}})
+        self.scan(refresh=True)
+        self.assertIn("id:999", ident.load_identify_cache()["itunes"])
+
     def test_a_run_that_dies_keeps_what_it_had(self):
         class Died(BaseException):   # not an Exception: nothing along the way may swallow it
             pass
@@ -260,6 +266,59 @@ class CatalogueTests(unittest.TestCase):
         found, _, saved = self.lookup(200, {"results": [{"trackName": "B", "artistName": "A"}]})
         self.assertEqual(found.title, "B")
         self.assertIn("id:123", saved)
+
+    def test_an_id_missing_from_this_store_is_searched_for_by_name(self):
+        asked = []
+
+        def get(url, **kw):
+            asked.append(url)
+            results = [{"trackName": "B", "artistName": "A", "trackTimeMillis": 100000}] if "search" in url else []
+
+            class Reply:
+                status = 200
+
+                async def __aenter__(self):
+                    return self
+
+                async def __aexit__(self, *a):
+                    return False
+
+                async def json(self, content_type=None):
+                    return {"results": results}
+
+            return Reply()
+
+        with mock.patch.dict(ident._ITUNES_CACHE, {}, clear=True):
+            found = asyncio.run(ident.async_fetch_catalog_info(types.SimpleNamespace(get=get), "123", "A", "B",
+                                                               cache={}))
+        self.assertEqual((found.duration, ["lookup" in u for u in asked]), (100.0, [True, False]))
+
+
+class FilenameNumberTests(unittest.TestCase):
+    def read(self, stem):
+        parsed = tags.parse_filename(stem)
+        return parsed["track"], parsed["artist"]
+
+    def test_a_number_that_belongs_to_the_name_is_not_a_track_number(self):
+        self.assertEqual(self.read("8 Graves - RIP"), (None, "8 Graves"))
+        self.assertEqual(self.read("100 gecs - money machine"), (None, "100 gecs"))
+
+    def test_track_numbers_are_still_read(self):
+        for stem, track in (("01 Band - Song", "01"), ("10 Band - Song", "10"), ("1 - Band - Song", "1"),
+                            ("3. Band - Song", "3")):
+            self.assertEqual(self.read(stem), (track, "Band"), stem)
+        self.assertEqual(self.read("3 Song"), ("3", None))
+
+
+class NoIdentifyTests(unittest.TestCase):
+    def test_auto_passes_it_on_to_the_steps_that_ask_shazam(self):
+        calls = []
+        with tempfile.TemporaryDirectory() as folder, \
+                mock.patch.object(run_all, "run_tool", side_effect=lambda t, a: calls.append((t, a)) or 0), \
+                contextlib.redirect_stdout(io.StringIO()):
+            run_all.main(["--tags", "--organize", "--no-identify", "--no-art", "--no-artists", "--no-lyrics",
+                          "--dry-run", folder])
+        self.assertEqual([(t, "--no-identify" in a) for t, a in calls], [("tags", True), ("organize", True)])
 
 
 class ApplyTests(unittest.TestCase):

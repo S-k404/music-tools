@@ -324,6 +324,46 @@ def save_identify_cache(cache: Dict[str, Any]) -> None:
         pass
 
 
+def _catalog_key(apple_track_id: Optional[str], artist: Optional[str], title: Optional[str]) -> str:
+    return f"id:{apple_track_id}" if apple_track_id else f"search:{artist} - {title}".lower()
+
+
+def _catalog_urls(apple_track_id: Optional[str], artist: Optional[str], title: Optional[str]) -> List[Tuple[str, bool]]:
+    """(url, is a search) to try in order. An id isn't in every country's store, so a search by name backs it up."""
+    urls = []
+    if apple_track_id:
+        urls.append((f"https://itunes.apple.com/lookup?id={apple_track_id}", False))
+    if artist and title:
+        query = urllib.parse.quote(f"{artist} {title}")
+        urls.append((f"https://itunes.apple.com/search?term={query}&entity=song&limit=5", True))
+    return urls
+
+
+def _catalog_from(data: Dict[str, Any], by_search: bool, apple_track_id: Optional[str],
+                  title: Optional[str]) -> Optional[CatalogTrackInfo]:
+    for r in data.get("results", []):
+        t_name = r.get("trackName")
+        a_name = r.get("artistName")
+        if not t_name or not a_name:
+            continue
+        # a search can answer with another song: its length would prove nothing
+        if by_search and key(re.sub(r"\(.*?\)", "", t_name)) != key(re.sub(r"\(.*?\)", "", title or "")):
+            continue
+        millis = r.get("trackTimeMillis")
+        return CatalogTrackInfo(
+            title=t_name.strip(),
+            artist=a_name.strip(),
+            album=(r.get("collectionName") or "").strip() or None,
+            duration=(millis / 1000.0) if millis else None,
+            year=(r.get("releaseDate") or "")[:4] or None,
+            genre=(r.get("primaryGenreName") or "").strip() or None,
+            track_number=str(r.get("trackNumber")) if r.get("trackNumber") else None,
+            apple_track_id=str(r.get("trackId")) if r.get("trackId") else apple_track_id,
+            cover_url=r.get("artworkUrl100"),
+        )
+    return None
+
+
 async def async_fetch_catalog_info(
     session: Optional[aiohttp.ClientSession],
     apple_track_id: Optional[str] = None,
@@ -332,7 +372,7 @@ async def async_fetch_catalog_info(
     cache: Optional[Dict[str, Any]] = None,
 ) -> Optional[CatalogTrackInfo]:
     """Asynchronously look up official catalog metadata and duration from iTunes / Apple Music."""
-    cache_key = f"id:{apple_track_id}" if apple_track_id else f"search:{artist} - {title}".lower()
+    cache_key = _catalog_key(apple_track_id, artist, title)
 
     # 1. In-memory check
     if cache_key in _ITUNES_CACHE:
@@ -353,48 +393,24 @@ async def async_fetch_catalog_info(
             _ITUNES_CACHE[cache_key] = cat
             return cat
 
-    url = None
-    if apple_track_id:
-        url = f"https://itunes.apple.com/lookup?id={apple_track_id}"
-    elif artist and title:
-        query = urllib.parse.quote(f"{artist} {title}")
-        url = f"https://itunes.apple.com/search?term={query}&entity=song&limit=5"
-
-    if not url:
+    urls = _catalog_urls(apple_track_id, artist, title)
+    if not urls:
         return None
 
     cat = None
     if session:
-        try:
-            async with session.get(url, headers={"User-Agent": "music-tools/1.0"},
-                                   timeout=aiohttp.ClientTimeout(total=5)) as resp:
-                if resp.status != 200:
-                    return None   # busy or down: not an answer, so don't remember it
-                data = await resp.json(content_type=None)
-                for r in data.get("results", []):
-                    t_name = r.get("trackName")
-                    a_name = r.get("artistName")
-                    if not t_name or not a_name:
-                        continue
-                    if not apple_track_id and key(re.sub(r"\(.*?\)", "", t_name)) != key(re.sub(r"\(.*?\)", "", title)):
-                        continue   # a search can answer with another song: its length would prove nothing
-                    millis = r.get("trackTimeMillis")
-                    dur = (millis / 1000.0) if millis else None
-                    year = (r.get("releaseDate") or "")[:4] or None
-                    cat = CatalogTrackInfo(
-                        title=t_name.strip(),
-                        artist=a_name.strip(),
-                        album=(r.get("collectionName") or "").strip() or None,
-                        duration=dur,
-                        year=year,
-                        genre=(r.get("primaryGenreName") or "").strip() or None,
-                        track_number=str(r.get("trackNumber")) if r.get("trackNumber") else None,
-                        apple_track_id=str(r.get("trackId")) if r.get("trackId") else apple_track_id,
-                        cover_url=r.get("artworkUrl100"),
-                    )
-                    break
-        except Exception:
-            return None
+        for url, by_search in urls:
+            try:
+                async with session.get(url, headers={"User-Agent": "music-tools/1.0"},
+                                       timeout=aiohttp.ClientTimeout(total=5)) as resp:
+                    if resp.status != 200:
+                        return None   # busy or down: not an answer, so don't remember it
+                    data = await resp.json(content_type=None)
+            except Exception:
+                return None
+            cat = _catalog_from(data, by_search, apple_track_id, title)
+            if cat:
+                break
     else:
         cat = fetch_catalog_info(apple_track_id, artist, title)
 
@@ -408,53 +424,28 @@ def fetch_catalog_info(apple_track_id: Optional[str] = None,
                        artist: Optional[str] = None,
                        title: Optional[str] = None) -> Optional[CatalogTrackInfo]:
     """Look up official catalog metadata and duration from iTunes / Apple Music."""
-    cache_key = f"id:{apple_track_id}" if apple_track_id else f"search:{artist} - {title}".lower()
+    cache_key = _catalog_key(apple_track_id, artist, title)
     if cache_key in _ITUNES_CACHE:
         return _ITUNES_CACHE[cache_key]
 
-    url = None
-    if apple_track_id:
-        url = f"https://itunes.apple.com/lookup?id={apple_track_id}"
-    elif artist and title:
-        query = urllib.parse.quote(f"{artist} {title}")
-        url = f"https://itunes.apple.com/search?term={query}&entity=song&limit=5"
-
-    if not url:
+    urls = _catalog_urls(apple_track_id, artist, title)
+    if not urls:
         return None
 
-    try:
-        req = urllib.request.Request(url, headers={"User-Agent": "music-tools/1.0"})
-        with urllib.request.urlopen(req, timeout=5) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            results = data.get("results", [])
-            for r in results:
-                t_name = r.get("trackName")
-                a_name = r.get("artistName")
-                if not t_name or not a_name:
-                    continue
-                if not apple_track_id and key(re.sub(r"\(.*?\)", "", t_name)) != key(re.sub(r"\(.*?\)", "", title)):
-                    continue
-                millis = r.get("trackTimeMillis")
-                dur = (millis / 1000.0) if millis else None
-                year = (r.get("releaseDate") or "")[:4] or None
-                cat = CatalogTrackInfo(
-                    title=t_name.strip(),
-                    artist=a_name.strip(),
-                    album=(r.get("collectionName") or "").strip() or None,
-                    duration=dur,
-                    year=year,
-                    genre=(r.get("primaryGenreName") or "").strip() or None,
-                    track_number=str(r.get("trackNumber")) if r.get("trackNumber") else None,
-                    apple_track_id=str(r.get("trackId")) if r.get("trackId") else apple_track_id,
-                    cover_url=r.get("artworkUrl100"),
-                )
-                _ITUNES_CACHE[cache_key] = cat
-                return cat
-    except Exception:
-        pass
+    cat = None
+    for url, by_search in urls:
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "music-tools/1.0"})
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        except Exception:
+            return None   # no answer is not "not in the catalogue": ask again next time
+        cat = _catalog_from(data, by_search, apple_track_id, title)
+        if cat:
+            break
 
-    _ITUNES_CACHE[cache_key] = None
-    return None
+    _ITUNES_CACHE[cache_key] = cat
+    return cat
 
 
 def extract_section_album(track: Dict[str, Any]) -> Optional[str]:
@@ -1063,14 +1054,16 @@ async def scan_and_identify(
 
     cache = load_identify_cache() if use_cache else {"tracks": {}, "itunes": {}}
     tracks_cache = cache.setdefault("tracks", {})
-    if refresh:
-        cache["itunes"] = {}
+    # --refresh-cache asks the catalogue again as well, and what it saved about other songs stays
+    lookups = {"itunes": {}} if refresh else cache
 
     unsaved = 0
 
     def save() -> None:
         nonlocal unsaved
         if use_cache and unsaved:
+            if refresh:
+                cache.setdefault("itunes", {}).update(lookups["itunes"])
             save_identify_cache(cache)
             unsaved = 0
 
@@ -1088,7 +1081,7 @@ async def scan_and_identify(
                 return None
             apple_id = next((str(a["id"]) for a in track.get("hub", {}).get("actions", []) if a.get("id")), None)
             return await async_fetch_catalog_info(itunes_session, apple_id, track["subtitle"], track["title"],
-                                                  cache=cache)
+                                                  cache=lookups)
 
         pbar = progress(queue, len(queue), "Identifying", hide_progress, unit="song")
         try:
@@ -1276,7 +1269,9 @@ def main() -> int:
         print(bold(green(f"  Matches ({len(high_confidence)}):")))
         for ev in high_confidence:
             dur_str = f"({format_seconds(ev.local.duration)} vs {format_seconds(ev.catalog.duration)})" if ev.catalog and ev.catalog.duration else f"({format_seconds(ev.local.duration)})"
-            tag_info = f" [Album: {ev.proposed_album}]" if ev.proposed_album else ""
+            writes = new_tag_values(ev, None).get("album") if ev.catalog and update_tags else None
+            tag_info = (f" [Album: {writes}]" if writes
+                        else f" [keeps album: {ev.local.album}]" if ev.local.album else "")
             pct = int(ev.confidence * 100)
             tag_label = "100%" if pct >= 100 else f"{pct}%"
             rename_note = ""

@@ -127,6 +127,7 @@ def main(argv: list = None) -> int:
     parser.add_argument("--no-lyrics", action="store_true", help="Skip lyrics")
     parser.add_argument("--interactive", action="store_true", help="Ask to confirm unsure matches (off by default)")
     parser.add_argument("--no-auto-album", action="store_true", help="Do not search online for missing album names")
+    parser.add_argument("--no-identify", action="store_true", help="Don't ask Shazam about songs with no artist")
     parser.add_argument("--config", help="Path to config.toml")
     args = parser.parse_args(argv)
     if args.everything:
@@ -166,6 +167,8 @@ def main(argv: list = None) -> int:
             tag_args.append("--apply")
         tag_args.append("--only-severe")
         tag_args.append("--missing-artists")   # before art and lyrics, which are looked up by artist
+        if args.no_identify:
+            tag_args.append("--no-identify")
         tag_args.extend(extra_paths)
         steps.append(("tags", "Fix misidentified tags from filenames", tag_args))
 
@@ -220,6 +223,8 @@ def main(argv: list = None) -> int:
             org_args.append("--dry-run")
         if args.no_auto_album:
             org_args.append("--no-auto-album")
+        if args.no_identify:
+            org_args.append("--no-identify")
         org_args.extend(extra_paths)
         steps.append(("organize", "Organize into Artist/Album folders for Jellyfin", org_args))
 
