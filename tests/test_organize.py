@@ -529,7 +529,8 @@ class OrganizeOneSongTests(unittest.TestCase):
 
 class RunAllTests(unittest.TestCase):
     def test_run_all_main_no_steps_when_all_disabled(self):
-        code = run_all.main(["--no-layout", "--no-art", "--no-artists", "--no-lyrics"])
+        with tempfile.TemporaryDirectory() as folder:   # not ~/Music, which a CI machine needn't have
+            code = run_all.main(["--no-layout", "--no-art", "--no-artists", "--no-lyrics", folder])
         self.assertEqual(code, 0)
 
 
