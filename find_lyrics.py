@@ -147,6 +147,9 @@ def has_lyrics(path: Path, formats: list, checked: dict = None) -> bool:
     return all(p.is_file() for p in existing_outputs(path, needed).values())
 
 
+SAVE_EVERY = 20   # how often (in songs) the memory of what was checked is written during a run
+
+
 def load_checked() -> dict:
     try:
         data = json.loads(CHECKED_FILE.read_text(encoding="utf-8"))
@@ -326,13 +329,17 @@ def _process_job(job: Job, translator: Translator, translate: bool, options: Opt
     return job
 
 
-def find_lyrics(jobs: list, translator: Translator, options: Options, workers: int, quiet: bool) -> None:
+def find_lyrics(jobs: list, translator: Translator, options: Options, workers: int, quiet: bool,
+                on_done=None) -> None:
+    """`on_done(job)` is called (in this thread) as each song finishes, so it can be saved straight away."""
     with CatProgress(len(jobs), "Finding lyrics", quiet) as bar:
         options.on_start = bar.start
         with ThreadPoolExecutor(workers) as pool:
             futures = [pool.submit(process_job, j, translator, options.translate, options) for j in jobs]
             for fut in as_completed(futures):
-                fut.result()
+                job = fut.result()
+                if on_done:
+                    on_done(job)
                 bar.advance()
 
 
@@ -733,10 +740,46 @@ def main():
         print(dim(f"  {'':11} Missing romanization leaves that column out. Run ./setup.sh to install it."))
     print()
 
-    find_lyrics(todo, translator, options, workers, quiet)
+    keeping = not args.dry_run and not options.lyrics_file
+    remembered = load_checked() if keeping else {}
+    update_own = True
+    unwritten = 0
+
+    def remember(j: Job) -> None:
+        key, now = str(j.path), time.time()
+        if j.status == "failed" and j.certain and not args.offline:
+            remembered[key] = {"status": "notfound", "at": now}
+        elif j.status == "skipped":
+            remembered[key] = {"status": "english", "at": now}
+        elif j.status == "done" and j.partial:
+            remembered[key] = {"status": "partial", "at": now}
+        elif j.status == "done" and not update_own and updates_own_lrc(j, opts["formats"]):
+            remembered[key] = {"status": "own-lrc-kept", "at": now}
+        elif j.status == "done" and not j.lyrics.synced and "lrc" in opts["formats"]:
+            remembered[key] = {"status": "unsynced", "at": now}
+        elif j.status == "done":
+            remembered.pop(key, None)
+
+    def keep(j: Job) -> None:
+        """Save a song as soon as it's found: stopping a long run keeps everything found so far."""
+        nonlocal unwritten
+        if args.dry_run or STOP.is_set():
+            return
+        if j.status == "found":
+            if updates_own_lrc(j, opts["formats"]) and not (opts["force"] or args.yes):
+                return   # changing your own .lrc is asked about once, at the end
+            save_job(j, opts["formats"], opts["force"], True, layers, j.was_partial)
+            j.status = "done"
+        if keeping:
+            remember(j)
+            unwritten += 1
+            if unwritten >= SAVE_EVERY:
+                unwritten = 0
+                save_checked(remembered)
+
+    find_lyrics(todo, translator, options, workers, quiet, on_done=keep)
 
     ready = [j for j in todo if j.status == "found"]
-    update_own = True
     own = [j for j in ready if updates_own_lrc(j, opts["formats"])]
     if own and not args.dry_run and not opts["force"] and not args.yes:
         update_own = confirm_update(own)
@@ -751,22 +794,9 @@ def main():
         for j in ready:
             j.status = "done"
 
-    if not args.dry_run and not options.lyrics_file:
-        remembered = load_checked()
+    if keeping:
         for j in todo:
-            key, now = str(j.path), time.time()
-            if j.status == "failed" and j.certain and not args.offline:
-                remembered[key] = {"status": "notfound", "at": now}
-            elif j.status == "skipped":
-                remembered[key] = {"status": "english", "at": now}
-            elif j.status == "done" and j.partial:
-                remembered[key] = {"status": "partial", "at": now}
-            elif j.status == "done" and not update_own and updates_own_lrc(j, opts["formats"]):
-                remembered[key] = {"status": "own-lrc-kept", "at": now}
-            elif j.status == "done" and not j.lyrics.synced and "lrc" in opts["formats"]:
-                remembered[key] = {"status": "unsynced", "at": now}
-            elif j.status == "done":
-                remembered.pop(key, None)
+            remember(j)
         save_checked(remembered)
 
     return report(todo, have, args, translator)

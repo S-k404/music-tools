@@ -23,7 +23,6 @@ from fix_misidentified_tags import apply_tags_to_file, get_current_tags
 
 # Shorter than this there's too little to fingerprint; longer is a mix or playlist, which has no single artist
 MIN_SECONDS, MAX_SECONDS = 30, 15 * 60
-SHAZAM_AT_ONCE = 2   # more than a couple at a time gets us rate limited
 # Words in a filename that mean somebody else made this version: a match without them is the wrong artist
 VERSION_WORDS = {"remix", "bootleg", "flip", "vip", "edit", "hardstyle", "mashup", "cover", "vs"}
 NUMBERED_NAME_RE = re.compile(r"^(?:track|audiotrack|audio|song|recording|videoplayback|untitled)[\s._-]*\d*$", re.IGNORECASE)
@@ -82,7 +81,7 @@ def shazam(paths: list, tolerance: float, min_confidence: float, workers: int, q
         import identify_music
         matches = asyncio.run(identify_music.scan_and_identify(paths, tolerance_seconds=tolerance,
                                                                min_confidence=min_confidence,
-                                                               workers=min(workers, SHAZAM_AT_ONCE), hide_progress=quiet))
+                                                               workers=workers, hide_progress=quiet))
     except Exception as e:   # no network, Shazam down: the songs just stay unknown this time
         log(yellow(f"  ! couldn't ask Shazam: {e}"))
         return {}
@@ -160,6 +159,8 @@ def resolve(metas: dict, music_dir: Path, fallback_artist: str = "Unknown Artist
         meta, match = metas[path], matches.get(path)
         if match and match.status == "ERROR":
             meta["why"] = "couldn't ask Shazam this time (rate limited or offline): run again later"
+        elif match and match.status == "UNREADABLE":
+            meta["why"] = "can't be read as audio (damaged or empty file?)"
         elif match and sure_enough(match, path.stem, tolerance, min_confidence):
             meta["artist"] = usual_spelling(match.proposed_artist, spellings)
             meta["artist_from"], meta["write"] = "shazam", True

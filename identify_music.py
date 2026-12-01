@@ -57,8 +57,8 @@ import aiohttp
 from common import (DEFAULTS, HERE, IS_WINDOWS, LOG_DIR, STOP,
                     atomic_write, bold, clean_path, cyan, dim,
                     find_audio, fit, folder_problem, green, heading,
-                    install_stop_handler, load_config, log, plural, progress,
-                    red, require, resolve, section, shell_quote, start_log,
+                    install_stop_handler, load_config, log, normal_ctrl_c, plural, progress,
+                    red, require, require_some_folder, resolve, section, shell_quote, start_log,
                     text_width, windows_safe, yellow)
 
 require("mutagen", "shazamio")
@@ -85,9 +85,17 @@ GENERIC_STEM_RE = re.compile(
     re.IGNORECASE,
 )
 HEX_OR_NUMBER_RE = re.compile(r"^[0-9a-fA-F_-]{1,16}$")
-# Shazam answers a burst with HTTP 429, which shazamio can sit on for minutes
-RECOGNIZE_TIMEOUT = 30     # seconds for one song
-GIVE_UP_AFTER = 4          # failures in a row: stop asking for the rest of this run
+# Shazam refuses a burst of lookups (HTTP 429), so they go a couple at a time, spaced out, and a refusal makes
+# every later one wait
+SHAZAM_AT_ONCE = 2
+SHAZAM_GAP = 1.0           # seconds between the starts of two lookups
+RECOGNIZE_TIMEOUT = 30     # seconds for one lookup
+BACKOFF = (2, 5, 10, 20, 30, 60)   # seconds to wait after the 1st, 2nd, ... refusal in a row
+# failures in a row before the rest of a run isn't asked about. A rate limit passes, so it gets about three
+# minutes of waiting; no network (or anything else) gets a quarter of one
+GIVE_UP_AFTER = 4
+GIVE_UP_RATE_LIMITED = 8
+SAVE_EVERY = 10            # new answers between writes of the cache, so a stopped run keeps them
 # Words that make a recording a different version: a match that lacks one of them is the wrong song to tag as.
 # Compared as whole words ("edit" is not in "Credits").
 VERSION_WORDS = {"remix", "bootleg", "flip", "vip", "edit", "dub", "mashup", "cover", "live", "acoustic",
@@ -324,6 +332,46 @@ def save_identify_cache(cache: Dict[str, Any]) -> None:
         pass
 
 
+def _catalog_urls(apple_track_id: Optional[str], artist: Optional[str], title: Optional[str]) -> List[Tuple[str, bool]]:
+    """(url, is a search) to try in order. The id isn't in every country's store, so a search backs it up."""
+    urls = []
+    if apple_track_id:
+        urls.append((f"https://itunes.apple.com/lookup?id={apple_track_id}", False))
+    if artist and title:
+        query = urllib.parse.quote(f"{artist} {title}")
+        urls.append((f"https://itunes.apple.com/search?term={query}&entity=song&limit=5", True))
+    return urls
+
+
+def _catalog_from(data: Dict[str, Any], by_search: bool, apple_track_id: Optional[str],
+                  title: Optional[str]) -> Optional[CatalogTrackInfo]:
+    for r in data.get("results", []):
+        t_name = r.get("trackName")
+        a_name = r.get("artistName")
+        if not t_name or not a_name:
+            continue
+        # a search can answer with another song: its length would prove nothing
+        if by_search and key(re.sub(r"\(.*?\)", "", t_name)) != key(re.sub(r"\(.*?\)", "", title or "")):
+            continue
+        millis = r.get("trackTimeMillis")
+        return CatalogTrackInfo(
+            title=t_name.strip(),
+            artist=a_name.strip(),
+            album=(r.get("collectionName") or "").strip() or None,
+            duration=(millis / 1000.0) if millis else None,
+            year=(r.get("releaseDate") or "")[:4] or None,
+            genre=(r.get("primaryGenreName") or "").strip() or None,
+            track_number=str(r.get("trackNumber")) if r.get("trackNumber") else None,
+            apple_track_id=str(r.get("trackId")) if r.get("trackId") else apple_track_id,
+            cover_url=r.get("artworkUrl100"),
+        )
+    return None
+
+
+def _catalog_key(apple_track_id: Optional[str], artist: Optional[str], title: Optional[str]) -> str:
+    return f"id:{apple_track_id}" if apple_track_id else f"search:{artist} - {title}".lower()
+
+
 async def async_fetch_catalog_info(
     session: Optional[aiohttp.ClientSession],
     apple_track_id: Optional[str] = None,
@@ -332,22 +380,17 @@ async def async_fetch_catalog_info(
     cache: Optional[Dict[str, Any]] = None,
 ) -> Optional[CatalogTrackInfo]:
     """Asynchronously look up official catalog metadata and duration from iTunes / Apple Music."""
-    cache_key = f"id:{apple_track_id}" if apple_track_id else f"search:{artist} - {title}".lower()
+    cache_key = _catalog_key(apple_track_id, artist, title)
 
     # 1. In-memory check
     if cache_key in _ITUNES_CACHE:
         return _ITUNES_CACHE[cache_key]
 
-    # 2. Disk cache check
-    if cache and "itunes" in cache and cache_key in cache["itunes"]:
-        entry = cache["itunes"][cache_key]
-        if entry:
-            cat = CatalogTrackInfo(**entry)
-            _ITUNES_CACHE[cache_key] = cat
-            return cat
-        else:
-            _ITUNES_CACHE[cache_key] = None
-            return None
+    # 2. Disk cache check (an empty entry is asked again: older runs saved failures that way)
+    if cache and (entry := cache.get("itunes", {}).get(cache_key)):
+        cat = CatalogTrackInfo(**entry)
+        _ITUNES_CACHE[cache_key] = cat
+        return cat
 
     # 3. Check if fetch_catalog_info is mocked in unit tests
     if getattr(fetch_catalog_info, "_mock_return_value", None) is not None or "unittest.mock" in sys.modules:
@@ -357,56 +400,29 @@ async def async_fetch_catalog_info(
             _ITUNES_CACHE[cache_key] = cat
             return cat
 
-    url = None
-    if apple_track_id:
-        url = f"https://itunes.apple.com/lookup?id={apple_track_id}"
-    elif artist and title:
-        query = urllib.parse.quote(f"{artist} {title}")
-        url = f"https://itunes.apple.com/search?term={query}&entity=song&limit=5"
-
-    if not url:
+    urls = _catalog_urls(apple_track_id, artist, title)
+    if not urls:
         return None
+    if not session:
+        return fetch_catalog_info(apple_track_id, artist, title)
 
     cat = None
-    if session:
+    for url, by_search in urls:
         try:
             async with session.get(url, headers={"User-Agent": "music-tools/1.0"},
                                    timeout=aiohttp.ClientTimeout(total=5)) as resp:
-                if resp.status == 200:
-                    data = await resp.json(content_type=None)
-                    results = data.get("results", [])
-                    for r in results:
-                        t_name = r.get("trackName")
-                        a_name = r.get("artistName")
-                        if not t_name or not a_name:
-                            continue
-                        if not apple_track_id and key(re.sub(r"\(.*?\)", "", t_name)) != key(re.sub(r"\(.*?\)", "", title)):
-                            continue   # a search can answer with another song: its length would prove nothing
-                        millis = r.get("trackTimeMillis")
-                        dur = (millis / 1000.0) if millis else None
-                        year = (r.get("releaseDate") or "")[:4] or None
-                        cat = CatalogTrackInfo(
-                            title=t_name.strip(),
-                            artist=a_name.strip(),
-                            album=(r.get("collectionName") or "").strip() or None,
-                            duration=dur,
-                            year=year,
-                            genre=(r.get("primaryGenreName") or "").strip() or None,
-                            track_number=str(r.get("trackNumber")) if r.get("trackNumber") else None,
-                            apple_track_id=str(r.get("trackId")) if r.get("trackId") else apple_track_id,
-                            cover_url=r.get("artworkUrl100"),
-                        )
-                        break
+                if resp.status != 200:
+                    return None   # busy or refused: nothing learnt, so nothing remembered
+                data = await resp.json(content_type=None)
         except Exception:
-            pass
-    else:
-        cat = fetch_catalog_info(apple_track_id, artist, title)
+            return None
+        cat = _catalog_from(data, by_search, apple_track_id, title)
+        if cat:
+            break
 
     _ITUNES_CACHE[cache_key] = cat
-    if cache is not None:
-        if "itunes" not in cache:
-            cache["itunes"] = {}
-        cache["itunes"][cache_key] = cat.__dict__ if cat else None
+    if cache is not None and cat:
+        cache.setdefault("itunes", {})[cache_key] = cat.__dict__
     return cat
 
 
@@ -414,53 +430,28 @@ def fetch_catalog_info(apple_track_id: Optional[str] = None,
                        artist: Optional[str] = None,
                        title: Optional[str] = None) -> Optional[CatalogTrackInfo]:
     """Look up official catalog metadata and duration from iTunes / Apple Music."""
-    cache_key = f"id:{apple_track_id}" if apple_track_id else f"search:{artist} - {title}".lower()
+    cache_key = _catalog_key(apple_track_id, artist, title)
     if cache_key in _ITUNES_CACHE:
         return _ITUNES_CACHE[cache_key]
 
-    url = None
-    if apple_track_id:
-        url = f"https://itunes.apple.com/lookup?id={apple_track_id}"
-    elif artist and title:
-        query = urllib.parse.quote(f"{artist} {title}")
-        url = f"https://itunes.apple.com/search?term={query}&entity=song&limit=5"
-
-    if not url:
+    urls = _catalog_urls(apple_track_id, artist, title)
+    if not urls:
         return None
 
-    try:
-        req = urllib.request.Request(url, headers={"User-Agent": "music-tools/1.0"})
-        with urllib.request.urlopen(req, timeout=5) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            results = data.get("results", [])
-            for r in results:
-                t_name = r.get("trackName")
-                a_name = r.get("artistName")
-                if not t_name or not a_name:
-                    continue
-                if not apple_track_id and key(re.sub(r"\(.*?\)", "", t_name)) != key(re.sub(r"\(.*?\)", "", title)):
-                    continue
-                millis = r.get("trackTimeMillis")
-                dur = (millis / 1000.0) if millis else None
-                year = (r.get("releaseDate") or "")[:4] or None
-                cat = CatalogTrackInfo(
-                    title=t_name.strip(),
-                    artist=a_name.strip(),
-                    album=(r.get("collectionName") or "").strip() or None,
-                    duration=dur,
-                    year=year,
-                    genre=(r.get("primaryGenreName") or "").strip() or None,
-                    track_number=str(r.get("trackNumber")) if r.get("trackNumber") else None,
-                    apple_track_id=str(r.get("trackId")) if r.get("trackId") else apple_track_id,
-                    cover_url=r.get("artworkUrl100"),
-                )
-                _ITUNES_CACHE[cache_key] = cat
-                return cat
-    except Exception:
-        pass
+    cat = None
+    for url, by_search in urls:
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "music-tools/1.0"})
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        except Exception:
+            return None
+        cat = _catalog_from(data, by_search, apple_track_id, title)
+        if cat:
+            break
 
-    _ITUNES_CACHE[cache_key] = None
-    return None
+    _ITUNES_CACHE[cache_key] = cat
+    return cat
 
 
 def extract_section_album(track: Dict[str, Any]) -> Optional[str]:
@@ -944,6 +935,67 @@ def undo_last_identify_run() -> int:
 
 
 # ==============================================================================
+# ASKING SHAZAM
+# ==============================================================================
+class ShazamGate:
+    """
+    Every lookup goes through here. A refusal (rate limit, timeout, no network) is waited out and the same song
+    asked again; too many in a row and the rest of the run is not asked at all.
+    """
+
+    def __init__(self, shazam):
+        self.shazam = shazam
+        self.refused = 0         # in a row
+        self.gave_up = False
+        self.quiet_until = 0.0   # nobody asks before this
+        self.next_start = 0.0
+
+    async def recognize(self, path: Path) -> Dict[str, Any]:
+        """Shazam's answer, {"unreadable": why} for a file it can't fingerprint, or {"error": why} if not asked."""
+        while not (self.gave_up or STOP.is_set()):
+            now = time.monotonic()
+            wait = max(self.quiet_until, self.next_start) - now
+            if wait > 0:
+                await asyncio.sleep(min(wait, 0.5))   # short naps, so Ctrl-C is noticed
+                continue
+            self.next_start = now + SHAZAM_GAP
+            try:
+                result = await asyncio.wait_for(self.shazam.recognize(path), RECOGNIZE_TIMEOUT)
+            except Exception as e:
+                if type(e).__name__ == "SignatureError":   # the file's fault: asking again won't help
+                    return {"unreadable": str(e) or "not readable as audio"}
+                now = time.monotonic()
+                if now >= self.quiet_until:   # lookups refused together count once
+                    self.refused += 1
+                    delay = BACKOFF[min(self.refused, len(BACKOFF)) - 1]
+                    self.quiet_until = now + delay
+                    limit = GIVE_UP_RATE_LIMITED if type(e).__name__ == "RateLimited" else GIVE_UP_AFTER
+                    if self.refused >= limit:
+                        self.gave_up = True
+                        log(yellow("  ! Shazam keeps refusing; not asking about the rest."))
+                    elif delay >= 10:
+                        log(dim(f"  … Shazam is busy; trying again in {delay}s (Ctrl-C stops)"))
+                continue
+            self.refused = 0
+            return result
+        return {"error": "Shazam stopped answering"}
+
+
+def _shazam_client(factory):
+    """
+    (Shazam, its web client or None). shazamio on its own retries a refusal 20 times inside one call, which
+    looks like a hang; with one attempt the refusal comes back here and ShazamGate does the waiting.
+    """
+    try:
+        from aiohttp_retry import ExponentialRetry
+        from shazamio.client import HTTPClient
+        client = HTTPClient(retry_options=ExponentialRetry(attempts=1))
+        return factory(http_client=client), client
+    except (ImportError, TypeError):
+        return factory(), None
+
+
+# ==============================================================================
 # MAIN ASYNC SCANNER
 # ==============================================================================
 async def scan_and_identify(
@@ -955,6 +1007,7 @@ async def scan_and_identify(
     workers: int = 8,
     use_cache: bool = True,
     hide_progress: bool = False,
+    refresh: bool = False,
 ) -> List[MatchEvaluation]:
     """Recognizes audio tracks in parallel using Shazam and applies evaluation guardrails."""
     from shazamio import Shazam
@@ -975,6 +1028,10 @@ async def scan_and_identify(
         local_results = list(pool.map(inspect_local, files))
 
     queue: List[Tuple[Path, LocalTrackInfo, Optional[str]]] = []
+    unreadable = [   # reported, not silently dropped
+        MatchEvaluation(local=LocalTrackInfo(path=p, duration=0.0, stem=p.stem), catalog=None, status="UNREADABLE",
+                        confidence=0.0, duration_diff=None, detail="Can't be read as audio (damaged or empty file?)")
+        for p, item in zip(files, local_results) if not item]
     for item in local_results:
         if not item:
             continue
@@ -986,106 +1043,109 @@ async def scan_and_identify(
         queue.append((p, info, issue))
 
     if not queue:
-        return []
+        return unreadable
 
+    # --refresh-cache asks again but keeps the new answers, so the --apply that follows doesn't have to ask
     cache = load_identify_cache() if use_cache else {"tracks": {}, "itunes": {}}
-    tracks_cache = cache.get("tracks", {})
+    tracks_cache = cache.setdefault("tracks", {})
 
-    evaluations: List[MatchEvaluation] = []
-    sem = asyncio.Semaphore(max(1, min(workers, 32)))
-    failures = 0   # in a row
+    evaluations: List[MatchEvaluation] = list(unreadable)
+    sem = asyncio.Semaphore(max(1, min(workers, SHAZAM_AT_ONCE)))
+    unsaved = 0
+    shazam_obj, web_client = _shazam_client(Shazam)
 
-    async with Shazam() as shazam, aiohttp.ClientSession() as itunes_session:
-        async def worker(item: Tuple[Path, LocalTrackInfo, Optional[str]]) -> MatchEvaluation:
-            nonlocal failures
-            p, info, issue = item
-            if STOP.is_set():
-                return MatchEvaluation(local=info, catalog=None, status="ABORTED", confidence=0.0,
-                                       duration_diff=None, detail="Interrupted", filename_issue=issue)
+    try:
+        async with shazam_obj as shazam, aiohttp.ClientSession() as itunes_session:
+            gate = ShazamGate(shazam)
 
-            cache_key = get_file_cache_key(p)
-            cached_entry = tracks_cache.get(cache_key) if use_cache else None
+            async def worker(item: Tuple[Path, LocalTrackInfo, Optional[str]]) -> MatchEvaluation:
+                nonlocal unsaved
+                p, info, issue = item
 
-            if cached_entry:
-                shazam_res = cached_entry.get("shazam", {})
-                cat_dict = cached_entry.get("catalog")
-                cat = CatalogTrackInfo(**cat_dict) if cat_dict else None
+                def not_judged(status: str, detail: str) -> MatchEvaluation:
+                    return MatchEvaluation(local=info, catalog=None, status=status, confidence=0.0,
+                                           duration_diff=None, detail=detail, filename_issue=issue)
+
+                if STOP.is_set():
+                    return not_judged("ABORTED", "Interrupted")
+
+                cache_key = get_file_cache_key(p)
+                cached_entry = None if refresh else tracks_cache.get(cache_key)
+
+                if cached_entry:
+                    shazam_res = cached_entry.get("shazam", {})
+                    cat_dict = cached_entry.get("catalog")
+                    cat = CatalogTrackInfo(**cat_dict) if cat_dict else None
+                else:
+                    async with sem:
+                        shazam_res = await gate.recognize(p)
+                    if shazam_res.get("unreadable"):
+                        return not_judged("UNREADABLE", "Can't be read as audio (damaged or empty file?)")
+                    if shazam_res.get("error"):   # not asked is not the same as "no match"
+                        return not_judged("ERROR", "Shazam couldn't be asked (rate limited or offline)")
+                    cat = None
+
+                matches = shazam_res.get("matches", [])
+                track = shazam_res.get("track", {})
+                s_title = track.get("title")
+                s_artist = track.get("subtitle")
+
+                if cat is None and matches and s_title and s_artist:
+                    apple_track_id = None
+                    for act in track.get("hub", {}).get("actions", []):
+                        if act.get("id"):
+                            apple_track_id = str(act["id"])
+                            break
+                    cat = await async_fetch_catalog_info(
+                        itunes_session, apple_track_id, s_artist, s_title, cache=cache
+                    )
+
+                if use_cache and (not cached_entry or (cat and not cached_entry.get("catalog"))):
+                    try:
+                        st = p.stat()
+                        tracks_cache[cache_key] = {
+                            "mtime": int(st.st_mtime),
+                            "size": st.st_size,
+                            "shazam": {
+                                "matches": matches[:1],
+                                "track": {
+                                    "title": s_title,
+                                    "subtitle": s_artist,
+                                    "sections": track.get("sections", []),
+                                    "genres": track.get("genres", {}),
+                                    "hub": track.get("hub", {}),
+                                } if track else {},
+                            },
+                            "catalog": cat.__dict__ if cat else None,
+                            "timestamp": time.time(),
+                        }
+                        unsaved += 1
+                        if unsaved >= SAVE_EVERY:
+                            unsaved = 0
+                            save_identify_cache(cache)
+                    except OSError:
+                        pass
+
                 return evaluate_shazam_result(
                     info, shazam_res, tolerance_seconds, min_confidence, catalog=cat, filename_issue=issue
                 )
 
-            async with sem:
-                if failures >= GIVE_UP_AFTER or STOP.is_set():
-                    shazam_res = {"error": "Shazam stopped answering"}
-                else:
-                    try:
-                        shazam_res = await asyncio.wait_for(shazam.recognize(p), RECOGNIZE_TIMEOUT)
-                        failures = 0
-                    except Exception as e:
-                        failures += 1
-                        shazam_res = {"error": str(e) or type(e).__name__}
-            if shazam_res.get("error"):   # not asked is not the same as "no match"
-                return MatchEvaluation(local=info, catalog=None, status="ERROR", confidence=0.0, duration_diff=None,
-                                       detail="Shazam couldn't be asked (rate limited or offline)", filename_issue=issue)
+            tasks = [asyncio.ensure_future(worker(item)) for item in queue]
 
-            matches = shazam_res.get("matches", [])
-            track = shazam_res.get("track", {})
-            s_title = track.get("title")
-            s_artist = track.get("subtitle")
-
-            cat = None
-            if matches and s_title and s_artist:
-                apple_track_id = None
-                for act in track.get("hub", {}).get("actions", []):
-                    if act.get("id"):
-                        apple_track_id = str(act["id"])
-                        break
-                cat = await async_fetch_catalog_info(
-                    itunes_session, apple_track_id, s_artist, s_title, cache=cache
-                )
-
-            if use_cache:
-                try:
-                    st = p.stat()
-                    tracks_cache[cache_key] = {
-                        "mtime": int(st.st_mtime),
-                        "size": st.st_size,
-                        "shazam": {
-                            "matches": matches[:1],
-                            "track": {
-                                "title": s_title,
-                                "subtitle": s_artist,
-                                "sections": track.get("sections", []),
-                                "genres": track.get("genres", {}),
-                                "hub": track.get("hub", {}),
-                            } if track else {},
-                        },
-                        "catalog": cat.__dict__ if cat else None,
-                        "timestamp": time.time(),
-                    }
-                except Exception:
-                    pass
-
-            return evaluate_shazam_result(
-                info, shazam_res, tolerance_seconds, min_confidence, catalog=cat, filename_issue=issue
-            )
-
-        tasks = [worker(item) for item in queue]
-
-        # Process with visual progress bar
-        pbar = progress(tasks, len(tasks), "Identifying audio fingerprints", hide_progress)
-        for coro in asyncio.as_completed(tasks):
-            if STOP.is_set():
-                break
-            ev = await coro
-            evaluations.append(ev)
-            if hasattr(pbar, "update"):
-                pbar.update(1)
-        if hasattr(pbar, "close"):
-            pbar.close()
-
-    if use_cache:
-        save_identify_cache(cache)
+            # Process with visual progress bar
+            pbar = progress(tasks, len(tasks), "Identifying audio fingerprints", hide_progress)
+            for coro in asyncio.as_completed(tasks):
+                ev = await coro
+                evaluations.append(ev)   # after Ctrl-C the ones still waiting come straight back as ABORTED
+                if hasattr(pbar, "update"):
+                    pbar.update(1)
+            if hasattr(pbar, "close"):
+                pbar.close()
+    finally:
+        if use_cache:
+            save_identify_cache(cache)
+        if web_client:
+            await web_client.close()
 
     return evaluations
 
@@ -1115,7 +1175,8 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument("--keep-picard-tags", action="store_true", help="Keep existing Picard/AcoustID tags")
     parser.add_argument("--undo", action="store_true", help="Revert the latest identification run")
     parser.add_argument("--report", type=str, help="Save identification report to a text file")
-    parser.add_argument("--workers", type=int, default=None, help="Number of concurrent Shazam lookups (default: from config, or 8)")
+    parser.add_argument("--workers", type=int, default=None,
+                        help="files to read at once (Shazam itself is asked at most two at a time)")
     parser.add_argument("--no-progress", action="store_true", help="Hide progress bar")
     parser.add_argument("--config", type=str, help="Path to config file")
     return parser.parse_args()
@@ -1138,11 +1199,12 @@ def main() -> int:
     update_tags = not args.no_tags and ident_cfg.get("update_tags", True)
     clear_picard = False if args.keep_picard_tags else (args.clear_picard if args.clear_picard is not None else ident_cfg.get("clear_picard", True))
     workers = args.workers or cfg.get("workers", 8)
-    use_cache = not args.no_cache and not args.refresh_cache
+    use_cache = not args.no_cache
 
     # Resolve input audio files
     music_dir = cfg.get("music_dir", "~/Music")
     scope_folders = args.paths or [resolve(f, music_dir) for f in ident_cfg.get("folders", ["."])]
+    require_some_folder(scope_folders)
     audio_files = list(find_audio(scope_folders, TAG_EXTS))
 
     if not audio_files:
@@ -1172,6 +1234,7 @@ def main() -> int:
             fix_filenames=fix_filenames,
             workers=workers,
             use_cache=use_cache,
+            refresh=args.refresh_cache,
             hide_progress=args.no_progress,
         )
     )
@@ -1189,8 +1252,13 @@ def main() -> int:
     unasked = [ev for ev in evaluations if ev.status == "ERROR"]
     if unasked:
         print(yellow(f"\n  ! Shazam couldn't be asked about {plural(len(unasked), 'song')} (rate limited or offline). "
-                     "Run the same command again later."))
-    for ev in (ev for ev in evaluations if ev.status != "ERROR"):
+                     "Run the same command again later: answers already given are remembered."))
+    unreadable = [ev for ev in evaluations if ev.status == "UNREADABLE"]
+    if unreadable:
+        print(yellow(f"\n  ! {plural(len(unreadable), 'file')} can't be read as audio (damaged or empty):"))
+        for ev in unreadable[:10]:
+            print(f"    {dim(ev.local.path.name)}")
+    for ev in (ev for ev in evaluations if ev.status not in ("ERROR", "UNREADABLE", "ABORTED")):
         if ev.status in ("CONFIRMED", "IDENTIFIED", "MISLABELED") and ev.confidence >= min_confidence:
             high_confidence.append(ev)
         elif ev.status in ("REJECT_MIX", "REJECT_SNIPPET", "REJECT_SKEW"):
@@ -1206,7 +1274,8 @@ def main() -> int:
         print(bold(green(f"  Matches ({len(high_confidence)}):")))
         for ev in high_confidence:
             dur_str = f"({format_seconds(ev.local.duration)} vs {format_seconds(ev.catalog.duration)})" if ev.catalog and ev.catalog.duration else f"({format_seconds(ev.local.duration)})"
-            tag_info = f" [Album: {ev.proposed_album}]" if ev.proposed_album else ""
+            writes = new_tag_values(ev, None).get("album") if ev.catalog and update_tags else None
+            tag_info = f" [Album: {writes}]" if writes else (f" [keeps album: {ev.local.album}]" if ev.local.album else "")
             pct = int(ev.confidence * 100)
             tag_label = "100%" if pct >= 100 else f"{pct}%"
             rename_note = ""
@@ -1269,24 +1338,29 @@ def main() -> int:
             print(yellow(f"  Could not save report: {e}"))
 
     # Apply changes or dry-run exit
+    if STOP.is_set():
+        print(yellow("\n  Stopped: nothing was changed. Answers already given are remembered.\n"))
+        return 130
+    unfinished = 1 if unasked else 0   # scripts need to know the job isn't done
     if not args.apply:
         print(bold(yellow("\n  Dry run: nothing was changed. Run with --apply to write tags and rename.\n")))
-        return 0
+        return unfinished
 
     if not high_confidence:
         print(yellow("\n  Nothing to apply.\n"))
-        return 0
+        return unfinished
 
     # Prompt user unless --yes is given
     if not args.yes:
         msg = f"\n  Apply changes to {len(high_confidence)} track(s) (update tags={update_tags}, rename={rename_files})? [y/N]: "
         try:
-            answer = input(msg).strip().lower()
-            if answer not in ("y", "yes"):
-                print("  Aborted.")
-                return 0
+            with normal_ctrl_c():
+                answer = input(msg).strip().lower()
         except (KeyboardInterrupt, EOFError):
-            print("\n  Aborted.")
+            print("\n  Aborted: nothing was changed. (--yes skips the question.)")
+            return 1
+        if answer not in ("y", "yes"):
+            print("  Aborted.")
             return 0
 
     # Execute changes and record undo log
@@ -1297,6 +1371,15 @@ def main() -> int:
 
     applied_count = 0
     fail_count = 0
+
+    undo_path = LOG_DIR / f"identify_undo_{undo_manifest['timestamp']}.json"
+
+    def save_undo() -> None:
+        try:
+            LOG_DIR.mkdir(exist_ok=True)
+            atomic_write(undo_path, json.dumps(undo_manifest, indent=2, ensure_ascii=False))
+        except OSError as e:
+            print(yellow(f"  Could not write undo manifest: {e}"))
 
     print(bold("\n  Applying changes..."))
     for ev in high_confidence:
@@ -1309,6 +1392,7 @@ def main() -> int:
         if ok:
             applied_count += 1
             undo_manifest["actions"].append(undo_rec)
+            save_undo()   # after every song: an interrupted run can still be taken back
             for a in acts:
                 print(f"    {green('✓')} {a}")
         else:
@@ -1316,17 +1400,11 @@ def main() -> int:
             for a in acts:
                 print(f"    {red('✗')} {a}")
 
-    # Write undo file
-    if undo_manifest["actions"]:
-        undo_path = LOG_DIR / f"identify_undo_{undo_manifest['timestamp']}.json"
-        try:
-            undo_path.write_text(json.dumps(undo_manifest, indent=2), encoding="utf-8")
-            print(dim(f"\n  Undo file saved to: {undo_path.name} (run 'mt identify --undo' to revert)"))
-        except Exception as e:
-            print(yellow(f"  Could not write undo manifest: {e}"))
+    if undo_path.is_file():
+        print(dim(f"\n  Undo file saved to: {undo_path.name} (run 'mt identify --undo' to revert)"))
 
     print(bold(green(f"\n  ✓ Finished: {applied_count} updated, {fail_count} failed.\n")))
-    return 0 if fail_count == 0 else 1
+    return 1 if fail_count else unfinished
 
 
 if __name__ == "__main__":

@@ -39,7 +39,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from common import (HERE, IS_WINDOWS, STOP, fetch_url, find_audio, install_hint, install_stop_handler, load_config, log,
-                    normal_ctrl_c, progress, require, resolve, shell_quote, start_log, subprocess_text, ytdlp_command)
+                    normal_ctrl_c, progress, require, require_some_folder, resolve, shell_quote, start_log, subprocess_text, ytdlp_command)
 
 require("mutagen", "PIL")
 
@@ -484,6 +484,7 @@ def main():
     paths = args.paths or [resolve(f, cfg["music_dir"]) for f in opts["folders"]]
     if cfg.get("_path"):
         log(f"Using config {cfg['_path']}")
+    require_some_folder(paths)
     files = list(find_audio(paths, AUDIO_EXTS | UNSUPPORTED_EXTS))
     unsupported = {p: f"{p.suffix} can't hold cover art (use --convert-webm)" if p.suffix.lower() == ".webm"
                    else f"{p.suffix} can't hold cover art (convert to m4a/mp3/flac first)"

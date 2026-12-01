@@ -1,5 +1,18 @@
 # Changelog
 
+## Fixed: `mt` reporting success when it couldn't do the job, and Shazam giving up on whole batches
+
+- A drive that isn't plugged in, or a path that doesn't exist, now stops `art`, `missing`, `artists`, `tags`,
+  `identify` and `all` with the reason and exit code 1 (they used to report "Done").
+- `identify`: Shazam is asked at most two songs at a time (it was 8, which it refuses); a refusal is waited out and
+  the song asked again. A failed iTunes length lookup is no longer remembered for good, `--refresh-cache` now keeps
+  the new answers (so the `--apply` that follows doesn't ask again), answers and the undo file are written as the run
+  goes, damaged files are listed, the preview shows the album that will really be written, and a run that couldn't
+  ask about every song exits 1.
+- `lyrics` saves each song as soon as it is found, so stopping a long run keeps them.
+- `"8 Graves - RIP"` is read as the artist 8 Graves, not track 8 by Graves.
+- `tags --apply` without a terminal no longer crashes. New: `all --no-identify`, `tags --no-identify`.
+
 ## Fixed: songs dumped into "Unknown Artist", wrong artists, missing artist pictures, lyrics lost to HTTP 429
 
 **Shazam tagging (`mt identify`)**

@@ -30,7 +30,7 @@ from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from common import DEFAULTS, STOP, find_audio, start_log, install_stop_handler, load_config, log, progress, require
+from common import DEFAULTS, STOP, find_audio, start_log, install_stop_handler, load_config, log, normal_ctrl_c, progress, require, require_some_folder
 
 require("mutagen")
 
@@ -203,11 +203,14 @@ def parse_filename(stem: str) -> Dict[str, Any]:
 
     # 1. Strip leading track number if present e.g. "01 - ", "01. ", "1. ", "01 "
     track_num = None
-    m_track = re.match(r"^(\d{1,3})(?:\s*[-–—\.]\s*|\s+)(.*)$", clean)
+    m_track = re.match(r"^(\d{1,3})(\s*[-–—\.]\s*|\s+)(.*)$", clean)
     working_name = clean
-    if m_track:
+    # "8 Graves - RIP", "100 gecs - money machine": only a space after the number and "Artist - Title" behind it
+    # means the number is part of the name ("01 Artist - Title" is still track 1)
+    if m_track and not (not m_track.group(2).strip() and not m_track.group(1).startswith("0")
+                        and re.search(r"\s[-–—]{1,2}\s", m_track.group(3))):
         track_num = m_track.group(1)
-        working_name = m_track.group(2).strip()
+        working_name = m_track.group(3).strip()
 
     # 2. Check for "Artist - Title" or "Artist | Title"
     dash_match = re.search(r"^(.*?)\s+(?:[-–—]{1,2}|[|｜])\s+(.*)$", working_name)
@@ -688,6 +691,7 @@ Examples:
                         help="careful mode: only true mismatches (skips CJK transliterations, typos, normal albums)")
     parser.add_argument("--missing-artists", action="store_true",
                         help="also work out the artist of songs with no Artist tag (filename, folder, then Shazam)")
+    parser.add_argument("--no-identify", action="store_true", help="with --missing-artists: don't ask Shazam")
     parser.add_argument("--workers", type=int, choices=range(1, 65), metavar="1-64",
                         help="files to process in parallel")
     parser.add_argument("--no-progress", action="store_true", help="hide the progress bar")
@@ -719,22 +723,29 @@ Examples:
     if opts["set_artist"] and not args.paths and not args.filter:
         sys.exit("--set-artist would rename the artist on every song: name the file(s) or add --filter TEXT.")
 
+    require_some_folder(paths)   # before asking anything about a library that isn't there
+
     # Safety guard: applying to the whole library without a filter needs confirmation
     whole_library = not args.paths or any(p.resolve() == Path(cfg["music_dir"]).resolve() for p in paths)
     if opts["dry_run"] is False and whole_library and not args.filter and not args.only_severe:
         print("\n[!] CAUTION: You are about to modify tags across your ENTIRE library:")
         print(f"    Path: {cfg['music_dir']}")
         print("    This will rewrite tags and remove MusicBrainz IDs from ALL matched files.")
-        if input("    Type 'YES' to continue: ").strip() != "YES":
-            print("Aborted. No files were modified.")
-            sys.exit(0)
+        try:
+            with normal_ctrl_c():
+                answer = input("    Type 'YES' to continue: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            answer = ""
+        if answer != "YES":
+            sys.exit("Aborted. No files were modified.")
 
     scan(paths, opts)
 
     if args.missing_artists and not STOP.is_set():
         import recover_artists
         files = list(find_audio(paths, SUPPORTED_EXTENSIONS, opts["filter"]))
-        recover_artists.run(files, cfg, apply=not opts["dry_run"], identify=cfg["organize"]["identify_unknown"],
+        recover_artists.run(files, cfg, apply=not opts["dry_run"], identify=cfg["organize"]["identify_unknown"] and not args.no_identify,
                             workers=opts["workers"], quiet=opts["no_progress"])
 
 

@@ -263,6 +263,8 @@ The same commands work everywhere. What differs:
   fixer's default preview mode never modify files.
 - Pressing Ctrl-C lets files that are being written finish, then stops. Songs
   that weren't done are saved for `--retry`.
+- A music folder or drive that isn't there stops the command with the reason
+  and exit code 1.
 - One unreadable, corrupt or read-only file is reported and skipped; it never
   stops the run. Bad config values are reported with the setting name.
 
@@ -464,6 +466,8 @@ For songs with no usable tags or a name like `track01`, `unknown` or `03 - song 
 
 A match is only listed for you to review, never applied, when the filename says remix, edit, live, slowed and the like and the matched song doesn't; when an untagged file has a real name that has nothing in common with the match; or when the two are written in different scripts. Applying writes title and artist (and the Album Artist, unless it is "Various Artists"). Album, track number, year and genre are filled in only where the song has none, or when it was plainly mislabeled, and "Song - Single" is never used as an album. `mt fix-names` is the same tool restricted to messy or unformatted filenames (`mt identify --fix-filenames`). The menu has it too, under "Tidy my files".
 
+Shazam refuses lookups that come too fast, so songs are asked about at most two at a time. A refusal is waited out and the song asked again; if it keeps refusing for a few minutes (or there is no network), the run stops asking, says how many songs are left and exits with code 1. Answers already given are saved as the run goes, so running the same command later only asks about the rest.
+
 ```bash
 mt identify                              # preview matches for identify.folders
 mt identify "/path/to/Folder" --apply    # identify those songs, write tags and rename
@@ -479,8 +483,8 @@ mt identify --undo                       # put back what the latest run changed
 | `--no-tags` | rename only, leave the tags alone |
 | `--tolerance SECONDS`, `--min-confidence 0-1` | tighten or loosen the two guards (config: `[identify]`) |
 | `--clear-picard` / `--keep-picard-tags` | remove, or keep, leftover MusicBrainz / AcoustID tags on identified files |
-| `--no-cache`, `--refresh-cache` | skip the saved answers (`identify_cache.json`), or ask Shazam again |
-| `--report FILE`, `--workers N`, `--yes`, `--no-progress` | save a text report, set the number of parallel lookups, skip questions, hide the bar |
+| `--no-cache`, `--refresh-cache` | don't read or write the saved answers (`identify_cache.json`), or ask Shazam again and save the new ones |
+| `--report FILE`, `--workers N`, `--yes`, `--no-progress` | save a text report, set how many files are read at once, skip questions, hide the bar |
 
 ## find_duplicates.py  (`mt dupes`)
 

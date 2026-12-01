@@ -280,7 +280,8 @@ class ShazamRefusingTests(unittest.TestCase):
         paths = [Path(f"{i}.flac") for i in range(10)]
         info = lambda p: identify_music.LocalTrackInfo(path=p, duration=100.0, stem=p.stem)
         with mock.patch.object(identify_music, "read_local_info", side_effect=info), \
-                mock.patch.dict(sys.modules, {"shazamio": types.SimpleNamespace(Shazam=Refusing)}):
+                mock.patch.dict(sys.modules, {"shazamio": types.SimpleNamespace(Shazam=Refusing)}), \
+                mock.patch.object(identify_music, "BACKOFF", (0,)), mock.patch.object(identify_music, "SHAZAM_GAP", 0):
             found = asyncio.run(identify_music.scan_and_identify(paths, workers=1, use_cache=False, hide_progress=True))
         self.assertEqual(len(asked), identify_music.GIVE_UP_AFTER)
         self.assertEqual({m.status for m in found}, {"ERROR"})

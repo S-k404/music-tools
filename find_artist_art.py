@@ -52,7 +52,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from common import (STOP, atomic_write, bold, clean_path, cyan, dim, fetch_url, find_audio, fit, folder_problem, green, heading, install_stop_handler,
-                    load_config, log, normal_ctrl_c, pink, plural, progress, red, require, resolve, section, shell_quote,
+                    load_config, log, normal_ctrl_c, pink, plural, progress, red, require, require_some_folder, resolve, section, shell_quote,
                     start_log, subprocess_text, text_width, windows_safe, yellow, ytdlp_command)
 
 require("mutagen", "PIL")
@@ -984,6 +984,7 @@ def main():
             manual = {jobs[0].name: args.image}
     else:
         paths = args.paths or [resolve(f, cfg["music_dir"]) for f in opts["folders"]]
+        require_some_folder(paths)
         files = list(find_audio(paths, AUDIO_EXTS | UNSUPPORTED_EXTS))
         fact("Songs", f"{len(files)} in {plural(len(paths), 'folder')}")
         jobs = collect(files, workers, quiet)

@@ -27,6 +27,7 @@ class RunAuto:
         patches = [mock.patch.object(run_all, "run_tool", side_effect=lambda t, a: calls.append((t, a)) or 0),
                    mock.patch.object(run_all, "tidy_work", return_value=list(work)),
                    mock.patch.object(run_all, "load_config", return_value=CFG),
+                   mock.patch.object(run_all, "require_some_folder"),   # the folders are as fake as the tools
                    mock.patch.object(run_all, "confirm",
                                      side_effect=lambda q: self.questions.append(q) or (answer(q) if callable(answer) else bool(answer))),
                    mock.patch.object(run_all, "wants_chooser", return_value=bool(chooser))]
@@ -169,6 +170,7 @@ class ChooserTests(RunAuto, unittest.TestCase):
                 mock.patch.object(run_all, "wants_chooser", return_value=True), \
                 mock.patch.object(run_all, "load_config", return_value=CFG), \
                 mock.patch.object(run_all, "tidy_work", return_value=[]), \
+                mock.patch.object(run_all, "require_some_folder"), \
                 mock.patch.object(run_all, "run_tool") as run, redirect_stdout(io.StringIO()):
             self.assertEqual(run_all.main([]), 1)
         run.assert_not_called()

@@ -491,6 +491,21 @@ def folder_problem(path) -> str:
         return f"can't read {p}: {e.strerror or e}"
 
 
+def require_some_folder(paths) -> None:
+    """
+    Stop (exit 1) with the reason when none of the files and folders named can be used: a drive that isn't
+    plugged in must not look like a library with nothing left to do.
+    """
+    problems = {}   # reason: the first path with it (a whole failed list on a missing drive says it once)
+    for p in (Path(p).expanduser() for p in paths):
+        problem = "" if p.is_file() else folder_problem(p)
+        if not problem:
+            return
+        problems.setdefault(problem, p)
+    if problems:
+        sys.exit("\n".join(f"Can't use {p}:\n  {problem}" for problem, p in problems.items()))
+
+
 _hinted = set()
 
 
