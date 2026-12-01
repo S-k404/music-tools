@@ -444,7 +444,8 @@ Live sets, mixes and unreleased tracks often have good filenames but wrong tags
 from Picard (e.g. a Boiler Room set tagged as a studio album track). This sets
 Title/Artist/Album from the filename, keeps a track number found in it
 (`03 - Title`), and removes the MusicBrainz/AcoustID IDs that point at the wrong
-release. It's a dry run unless you pass `--apply`.
+release. It's a dry run unless you pass `--apply`. Applying first records what
+each tag held, so `mt identify --undo` puts the tags back.
 
 ```bash
 mt fix                     # preview the whole library

@@ -35,9 +35,7 @@ Usage:
 
 import argparse
 import asyncio
-import base64
 import copy
-import io
 import json
 import os
 import re
@@ -69,7 +67,7 @@ import mutagen
 from mutagen import File as MutagenFile
 from mutagen.id3 import (ID3, TALB, TCON, TDRC, TIT2, TPE1, TPE2, TPOS, TRCK,
                          ID3NoHeaderError)
-from mutagen.mp4 import MP4, MP4FreeForm
+from mutagen.mp4 import MP4
 
 from artist_guess import key, is_placeholder
 from fix_album_art import clean_text, word_list
@@ -78,7 +76,7 @@ from fix_misidentified_tags import (SUPPORTED_EXTENSIONS as TAG_EXTS,
                                     MUSICBRAINZ_VORBIS_PREFIXES,
                                     PICARD_ID3_FRAMES, PICARD_MARKERS,
                                     PICARD_TXXX_MARKERS, TRACK_KEYS_VORBIS,
-                                    is_picard_key, tag_kind)
+                                    is_picard_key, restore_tags, save_tags, tag_kind)
 from organize_music import ILLEGAL_CHARS_RE, PLACEHOLDER_NAMES, SIDECAR_EXTS, sanitize_name
 from shazam_pace import GIVE_UP_AFTER, Pacer, Unavailable, Unreadable, estimate, open_shazam
 
@@ -728,64 +726,6 @@ def _set_tag(tags: Any, kind: str, name: str, value: Optional[str]) -> None:
         tags[name] = [str(value)]
 
 
-def _pack(value: Any) -> Any:
-    """One MP4 value as JSON: text and numbers as they are, raw bytes and number pairs labelled."""
-    if isinstance(value, MP4FreeForm):
-        return {"bytes": base64.b64encode(value).decode("ascii"), "format": int(value.dataformat),
-                "version": value.version}
-    return {"pair": list(value)} if isinstance(value, tuple) else value
-
-
-def _unpack(value: Any) -> Any:
-    if not isinstance(value, dict):
-        return value
-    if "pair" in value:
-        return tuple(value["pair"])
-    return MP4FreeForm(base64.b64decode(value["bytes"]), dataformat=value["format"], version=value["version"])
-
-
-def save_tags(tags: Any, kind: str, names: List[str]) -> Dict[str, Any]:
-    """
-    Exactly what these tags hold now (every value, or nothing at all), in a form the undo file can keep.
-    restore_tags() puts it back.
-    """
-    saved: Dict[str, Any] = {"kind": kind, "names": list(dict.fromkeys(names))}
-    if kind == "id3":   # frames are of many types: keep them in ID3's own format
-        box = ID3()
-        for name in saved["names"]:
-            for frame in tags.getall(name):
-                box.add(frame)
-        out = io.BytesIO()
-        box.save(out, padding=lambda info: 0)
-        saved["frames"] = base64.b64encode(out.getvalue()).decode("ascii")
-    elif kind == "vorbis":   # a list of (name, value): a tag with several values has several entries
-        wanted = {name.lower() for name in saved["names"]}
-        saved["values"] = [[name, value] for name, value in tags if name.lower() in wanted]
-    else:   # mp4
-        saved["values"] = {name: [_pack(v) for v in tags[name]] for name in saved["names"] if name in tags}
-    return saved
-
-
-def restore_tags(tags: Any, saved: Dict[str, Any]) -> None:
-    """Make the tags named in `saved` hold what they held then; one the song didn't have is removed."""
-    kind, names = saved["kind"], saved["names"]
-    if kind == "id3":
-        for name in names:
-            tags.delall(name)
-        for frame in ID3(io.BytesIO(base64.b64decode(saved["frames"]))).values():
-            tags.add(frame)
-        return
-    for name in names:
-        if name in tags:
-            del tags[name]
-    if kind == "vorbis":
-        for name, value in saved["values"]:
-            tags.append((name, value))
-    else:
-        for name, values in saved["values"].items():
-            tags[name] = [_unpack(v) for v in values]
-
-
 def new_tag_values(item: "MatchEvaluation", album_artist: Optional[str]) -> Dict[str, str]:
     """
     What to write for this match. Title and artist always. The album (with its track number, year and genre) only
@@ -922,9 +862,24 @@ def apply_tags_and_rename(
     return True, undo_record, actions
 
 
+def read_undo_actions(path: Path) -> List[Dict[str, Any]]:
+    """The songs one run changed. A .jsonl file (`mt tags`) has one per line, newest last."""
+    text = path.read_text(encoding="utf-8")
+    if path.suffix != ".jsonl":
+        return json.loads(text).get("actions", [])
+    actions = []
+    for line in text.splitlines():
+        try:
+            actions.append(json.loads(line))
+        except ValueError:
+            pass   # a line cut short by a crash: its song was not written yet
+    return actions[::-1]
+
+
 def undo_last_identify_run() -> int:
     """Restores files and tags from the most recent identify undo log."""
-    undo_files = sorted(LOG_DIR.glob("identify_undo_*.json"), key=lambda p: (p.stat().st_mtime, p.name), reverse=True)
+    undo_files = sorted([*LOG_DIR.glob("identify_undo_*.json"), *LOG_DIR.glob("identify_undo_*.jsonl")],
+                        key=lambda p: (p.stat().st_mtime, p.name), reverse=True)
     if not undo_files:
         print("No identify undo file found in logs/.")
         return 0
@@ -932,11 +887,9 @@ def undo_last_identify_run() -> int:
     latest = undo_files[0]
     print(f"Undoing {latest.name}...")
     try:
-        data = json.loads(latest.read_text(encoding="utf-8"))
+        actions = read_undo_actions(latest)
     except Exception as e:
         sys.exit(f"Could not read undo file {latest}: {e}")
-
-    actions = data.get("actions", [])
     restored = 0
     errors = 0
 
@@ -994,7 +947,7 @@ def undo_last_identify_run() -> int:
 
     if not errors:   # done: the next --undo goes one run further back instead of repeating this one
         try:
-            latest.rename(latest.with_suffix(".undone"))
+            latest.rename(latest.with_name(latest.name + ".undone"))
         except OSError:
             pass
     print(green(f"✓ Restored {restored} file(s).") + (yellow(f" ({errors} failed)") if errors else ""))

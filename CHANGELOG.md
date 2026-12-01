@@ -8,6 +8,8 @@
 - A match whose Apple id isn't in your country's store is looked up by name, so its length can still be checked.
 - The `identify` preview shows the album that will really be written, or the one that is kept.
 - New: `auto --no-identify` and `tags --no-identify`, to leave Shazam alone.
+- `tags --apply` can be undone: it records what every tag held before changing it, and `identify --undo`
+  puts it back.
 
 ## Fixed: Shazam refusing most songs, and `mt` saying "done" when it had done nothing
 

@@ -16,6 +16,7 @@ import mutagen
 from mutagen.id3 import TPE1, TSOP, TXXX, UFID
 from mutagen.mp4 import AtomDataType, MP4FreeForm
 
+import fix_misidentified_tags as tags_tool
 import identify_music as ident
 
 
@@ -161,6 +162,51 @@ class WritingTests(unittest.TestCase):
                 code, out = self.undo(record)
                 self.assertEqual(code, 0, out)
                 self.assertEqual(self.every_tag(path), before)
+
+    def rebuild_tags(self, dry_run=False):
+        """`mt fix --apply` on the test folder, with its logs kept in the folder too."""
+        opts = {"dry_run": dry_run, "title_mode": "auto", "album_mode": "folder", "update_artist": True,
+                "set_artist": "", "clear_picard": True, "clear_tracks": True, "filter": None,
+                "only_mismatched": False, "only_severe": False, "workers": 4, "no_progress": True}
+        with mock.patch.object(tags_tool, "LOG_DIR", self.dir / "logs"), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            tags_tool.scan([self.dir], opts)
+        return out.getvalue()
+
+    def test_a_tag_rebuild_can_be_taken_back(self):
+        paths = [self.song(f"01 Band - Song.{ext}") for ext in ("flac", "mp3", "m4a", "wav", "aiff")]
+        for path in paths:
+            self.add_picard_tags(path)
+        before = [self.every_tag(p) for p in paths]
+        self.assertIn("Undo file saved to", self.rebuild_tags())
+        self.assertEqual(mutagen.File(paths[0])["artist"], ["Band"])
+        with mock.patch.object(ident, "LOG_DIR", self.dir / "logs"), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(ident.undo_last_identify_run(), 0, out.getvalue())
+            ident.undo_last_identify_run()
+        self.assertEqual([self.every_tag(p) for p in paths], before)
+        self.assertIn("No identify undo file", out.getvalue())
+
+    def test_a_tag_preview_leaves_no_undo_file(self):
+        self.song("01 Band - Song.flac")
+        self.rebuild_tags(dry_run=True)
+        self.assertFalse((self.dir / "logs").exists())
+
+    def test_tags_are_not_rewritten_when_their_old_values_cant_be_recorded(self):
+        path = self.song("01 Band - Song.flac", artist="Mine")
+        with mock.patch.object(tags_tool.UndoJournal, "add", side_effect=OSError("disk full")):
+            self.assertIn("disk full", self.rebuild_tags())
+        self.assertEqual(mutagen.File(path)["artist"], ["Mine"])
+
+    def test_a_line_cut_short_by_a_crash_does_not_block_the_undo(self):
+        path = self.song("01 Band - Song.flac", artist="Mine")
+        self.rebuild_tags()
+        journal = next((self.dir / "logs").glob("identify_undo_*.jsonl"))
+        with journal.open("a", encoding="utf-8") as f:
+            f.write('{"original_path": "/half')
+        with mock.patch.object(ident, "LOG_DIR", self.dir / "logs"), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(ident.undo_last_identify_run(), 0)
+        self.assertEqual(mutagen.File(path)["artist"], ["Mine"])
 
     def test_undoing_a_rename_leaves_the_tags_alone(self):
         path = self.song("a.flac")

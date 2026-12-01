@@ -77,7 +77,7 @@ CHANGES = {
     "layout": ("merges duplicate album folders and deletes junk files",
                "Really tidy the folders? An undo file is saved (deleted junk can't come back)."),
     "tags": ("rewrites the tags inside songs whose tags look wrong, and fills in missing artists",
-             "Really rewrite those tags? This changes the files themselves and can't be undone."),
+             "Really rewrite those tags? This changes the files themselves (mt identify --undo puts them back)."),
     "duplicates": ("removes the loose copies of songs that are also in an album folder",
                    "Really remove the loose copies? They go to the Trash." if sys.platform == "darwin"
                    else "Really delete the loose copies? They can't be brought back."),

@@ -18,26 +18,33 @@ What it does:
   - Removes MusicBrainz / AcoustID tags that link the file to the wrong release
   - Dry run by default: prints current vs. proposed tags, writes nothing
     until you pass --apply
+  - --apply records what every changed tag held, so `mt identify --undo` puts it back
   - Reads files in parallel with a progress bar; settings come from config.toml
 """
 
 import argparse
+import base64
+import io
+import itertools
+import json
 import re
 import sys
+import threading
+import time
 import unicodedata
 from concurrent.futures import ThreadPoolExecutor
 from difflib import SequenceMatcher
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from common import (DEFAULTS, STOP, find_audio, start_log, install_stop_handler, load_config, log, progress, require,
-                    ask_line, require_places)
+from common import (DEFAULTS, LOG_DIR, STOP, ask_line, find_audio, install_stop_handler, load_config, log, progress,
+                    require, require_places, start_log)
 
 require("mutagen")
 
 import mutagen
 from mutagen.id3 import ID3, TALB, TIT2, TPE1, TPE2, TRCK
-from mutagen.mp4 import MP4
+from mutagen.mp4 import MP4, MP4FreeForm
 
 # ==============================================================================
 # CONSTANTS
@@ -404,6 +411,106 @@ def get_current_tags(audio: Any) -> Dict[str, Any]:
     return result
 
 
+def _pack(value: Any) -> Any:
+    """One MP4 value as JSON: text and numbers as they are, raw bytes and number pairs labelled."""
+    if isinstance(value, MP4FreeForm):
+        return {"bytes": base64.b64encode(value).decode("ascii"), "format": int(value.dataformat),
+                "version": value.version}
+    return {"pair": list(value)} if isinstance(value, tuple) else value
+
+
+def _unpack(value: Any) -> Any:
+    if not isinstance(value, dict):
+        return value
+    if "pair" in value:
+        return tuple(value["pair"])
+    return MP4FreeForm(base64.b64decode(value["bytes"]), dataformat=value["format"], version=value["version"])
+
+
+def save_tags(tags: Any, kind: str, names: List[str]) -> Dict[str, Any]:
+    """
+    Exactly what these tags hold now (every value, or nothing at all), in a form the undo file can keep.
+    restore_tags() puts it back.
+    """
+    saved: Dict[str, Any] = {"kind": kind, "names": list(dict.fromkeys(names))}
+    if kind == "id3":   # frames are of many types: keep them in ID3's own format
+        box = ID3()
+        for name in saved["names"]:
+            for frame in tags.getall(name):
+                box.add(frame)
+        out = io.BytesIO()
+        box.save(out, padding=lambda info: 0)
+        saved["frames"] = base64.b64encode(out.getvalue()).decode("ascii")
+    elif kind == "vorbis":   # a list of (name, value): a tag with several values has several entries
+        wanted = {name.lower() for name in saved["names"]}
+        saved["values"] = [[name, value] for name, value in tags if name.lower() in wanted]
+    else:   # mp4
+        saved["values"] = {name: [_pack(v) for v in tags[name]] for name in saved["names"] if name in tags}
+    return saved
+
+
+def restore_tags(tags: Any, saved: Dict[str, Any]) -> None:
+    """Make the tags named in `saved` hold what they held then; one the song didn't have is removed."""
+    kind, names = saved["kind"], saved["names"]
+    if kind == "id3":
+        for name in names:
+            tags.delall(name)
+        for frame in ID3(io.BytesIO(base64.b64decode(saved["frames"]))).values():
+            tags.add(frame)
+        return
+    for name in names:
+        if name in tags:
+            del tags[name]
+    if kind == "vorbis":
+        for name, value in saved["values"]:
+            tags.append((name, value))
+    else:
+        for name, values in saved["values"].items():
+            tags[name] = [_unpack(v) for v in values]
+
+
+def keys_a_rebuild_may_change(tags: Any, kind: str) -> List[str]:
+    """Every tag apply_tags_to_file() can rewrite or remove in this file."""
+    own = {"vorbis": ("title", "artist", "albumartist", "artists", "album", *TRACK_KEYS_VORBIS),
+           "id3": ("TIT2", "TPE1", "TPE2", "TALB", "TRCK", "TPOS"),
+           "mp4": ("\xa9nam", "\xa9ART", "aART", "\xa9alb", "trkn", "disk")}[kind]
+    items = list(tags.items()) if kind == "id3" else [(k, None) for k in tags.keys()]
+    return [*own, *(k for k, frame in items if is_picard_key(kind, k, frame))]
+
+
+class UndoJournal:
+    """
+    One line per song, written before the song is changed, so even a run that dies can be taken back by
+    `mt identify --undo`. Songs are processed on several threads.
+    """
+
+    def __init__(self, folder: Path):
+        folder.mkdir(exist_ok=True)
+        stamp = time.strftime("%Y-%m-%d_%H-%M-%S")
+        for n in itertools.count(1):
+            self.path = folder / f"identify_undo_{stamp}{f'-{n}' if n > 1 else ''}.jsonl"
+            try:
+                self.file = self.path.open("x", encoding="utf-8")
+                break
+            except FileExistsError:
+                continue
+        self.lock = threading.Lock()
+        self.count = 0
+
+    def add(self, path: Path, saved: Dict[str, Any]) -> None:
+        line = json.dumps({"original_path": str(path), "new_path": str(path), "sidecar_moves": [],
+                           "saved_tags": saved})
+        with self.lock:
+            self.file.write(line + "\n")
+            self.file.flush()
+            self.count += 1
+
+    def close(self) -> None:
+        self.file.close()
+        if not self.count:
+            self.path.unlink(missing_ok=True)
+
+
 def apply_tags_to_file(
     audio: Any,
     proposed_title: str,
@@ -412,11 +519,13 @@ def apply_tags_to_file(
     proposed_track: Optional[str] = None,
     clear_picard: bool = True,
     clear_tracks: bool = True,
+    before_save: Optional[Callable[[Dict[str, Any]], None]] = None,
 ) -> Tuple[bool, List[str]]:
     """
     Write the proposed tags and strip Picard tags on the audio object.
     If the filename carried a track number ("01 - Title") it is written instead
-    of being cleared. Returns (saved, actions_taken).
+    of being cleared. Returns (saved, actions_taken). `before_save` gets what the tags held (for restore_tags)
+    just before the file is written, and only when something changes; if it raises, the file stays as it was.
     """
     kind = tag_kind(audio)
     if kind is None:
@@ -425,6 +534,9 @@ def apply_tags_to_file(
         audio.add_tags()
     tags = audio.tags
     actions: List[str] = [f"Set title='{proposed_title}'"]
+    if before_save:
+        names = keys_a_rebuild_may_change(tags, kind)
+        held = save_tags(tags, kind, names)
 
     if kind == "vorbis":
         tags["title"] = [proposed_title]
@@ -500,6 +612,8 @@ def apply_tags_to_file(
             del tags[k]
         actions.append(f"Removed {len(picard)} Picard/MB tag(s)")
 
+    if before_save and save_tags(tags, kind, names) != held:
+        before_save(held)
     audio.save()
     return True, actions
 
@@ -584,6 +698,7 @@ def _process_audio_file(filepath: Path, opts: Dict[str, Any]) -> Optional[Dict[s
         lines.append("  -> [DRY RUN] No changes written to disk.")
     else:
         try:
+            journal = opts.get("journal")
             success, actions = apply_tags_to_file(
                 audio=audio,
                 proposed_title=proposed_title,
@@ -592,6 +707,7 @@ def _process_audio_file(filepath: Path, opts: Dict[str, Any]) -> Optional[Dict[s
                 proposed_track=proposed["track"],
                 clear_picard=opts["clear_picard"],
                 clear_tracks=opts["clear_tracks"],
+                before_save=(lambda held: journal.add(filepath, held)) if journal else None,
             )
             lines.append(f"  -> [{'APPLIED' if success else 'FAILED'}] {'; '.join(actions)}")
             error = not success
@@ -620,13 +736,24 @@ def scan(paths: List[Path], opts: Dict[str, Any]) -> None:
     log()
 
     results = []
-    with ThreadPoolExecutor(opts["workers"]) as pool:
-        work = pool.map(lambda p: process_audio_file(p, opts), audio_files)
-        for res in progress(work, total_files, "Checking tags", opts["no_progress"]):
-            if res is not None:
-                for line in res["lines"]:
-                    log(line)
-                results.append(res)
+    journal = None
+    if not opts["dry_run"]:
+        try:
+            journal = UndoJournal(LOG_DIR)
+        except OSError as e:
+            sys.exit(f"Can't write the undo file ({e.strerror or e}), so nothing was changed.")
+        opts = {**opts, "journal": journal}
+    try:
+        with ThreadPoolExecutor(opts["workers"]) as pool:
+            work = pool.map(lambda p: process_audio_file(p, opts), audio_files)
+            for res in progress(work, total_files, "Checking tags", opts["no_progress"]):
+                if res is not None:
+                    for line in res["lines"]:
+                        log(line)
+                    results.append(res)
+    finally:
+        if journal:
+            journal.close()
 
     shown = [r for r in results if "filepath" in r]
     errors = [r for r in results if r.get("error")]
@@ -648,6 +775,8 @@ def scan(paths: List[Path], opts: Dict[str, Any]) -> None:
         print("\nDry run: no files were modified. Re-run with --apply to write changes.")
     else:
         print(f"\nUpdated {len(shown) - len(errors)} file(s).")
+        if journal.count:
+            print(f"Undo file saved to: {journal.path.name} (run 'mt identify --undo' to put the tags back)")
 
 
 # ==============================================================================

@@ -190,15 +190,17 @@ def write_tags(items: list) -> tuple:
                 if tags is not None and name in tags:
                     value = tags[name]
                     before["albumartist"] = str(value[0] if isinstance(value, list) else value)
+            held = []
             ok, notes = apply_tags_to_file(audio, current["title"] or meta["title"], meta["artist"],
-                                           clear_picard=False, clear_tracks=False)
+                                           clear_picard=False, clear_tracks=False, before_save=held.append)
             if not ok:
                 raise ValueError("; ".join(notes))
         except Exception as e:
             failed.append((path, str(e) or type(e).__name__))
             continue
         written.append(path)
-        undo.append({"original_path": str(path), "new_path": str(path), "sidecar_moves": [], "original_tags": before})
+        undo.append({"original_path": str(path), "new_path": str(path), "sidecar_moves": [], "original_tags": before,
+                     "saved_tags": held[0] if held else {}})
 
     manifest = None
     if undo:
