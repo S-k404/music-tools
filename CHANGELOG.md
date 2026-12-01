@@ -1,5 +1,33 @@
 # Changelog
 
+## Fixed: Shazam refusing most songs, and `mt` saying "done" when it had done nothing
+
+**Shazam (`mt identify`, `mt fix-names`, `mt organize`)**
+
+- Songs are now asked about one at a time. Asking eight at once got six refused (HTTP 429), and the library's own
+  twenty retries then kept the block going until the run gave up. A refusal is now waited out, and you are told.
+  This is slower: Shazam decides the pace, from a few seconds to about half a minute a song.
+- A damaged file is reported as damaged. It no longer counts as Shazam failing, so a few of them can't end the run.
+- Answers are saved as the run goes, so stopping or crashing loses nothing and running again carries on.
+  `--refresh-cache` now saves the new answers, and a catalogue lookup that failed is tried again.
+- The undo file is written before the first change and after every song, including a song whose tags were written
+  but couldn't be renamed. A missing `logs` folder no longer loses it.
+- `identify` ends with exit code 1 when some songs couldn't be asked about.
+
+**The `mt` command**
+
+- A flag typo is never "corrected" into its opposite: `--no-apply` used to run as `--apply`, `--no-delete` as
+  `--delete` and `--no-force` as `--force`.
+- With the music drive unplugged or a path mistyped, every command says so and fails. `artists --list-missing`
+  used to answer "Every artist has a picture".
+- Ctrl-C stops `mt auto` altogether, not only the step that was running.
+- No more tracebacks from `tags --apply` without a keyboard (it also takes `--yes` now) or Ctrl-C in `dupes --pick`.
+- In the menu, an unticked box now wins over the saved setting. Unticking "Rename files" used to rename anyway.
+  New to support this: `--no-force`, `--no-convert-webm`, `--crop`, `--romanized`, `--auto-album`, `--artist-art`,
+  `--clean`, `--identify`.
+- Lyrics and covers can be saved for a song whose name is at the filesystem's length limit.
+- A warning if the Python that `.venv` was built with has been removed.
+
 ## Fixed: songs dumped into "Unknown Artist", wrong artists, missing artist pictures, lyrics lost to HTTP 429
 
 **Shazam tagging (`mt identify`)**

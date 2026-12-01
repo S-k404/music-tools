@@ -50,8 +50,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
-from common import (HERE, STOP, atomic_write, bold, dim, find_audio, fit, folder_problem, green, install_stop_handler, load_config,
-                    log, normal_ctrl_c, plural, red, require, resolve, section, start_log, text_width, yellow)
+from common import (HERE, STOP, atomic_write, bold, confirm, dim, find_audio, fit, folder_problem, green,
+                    install_stop_handler, load_config, log, plural, red, require, resolve, section, start_log,
+                    temp_path, text_width, yellow)
 
 require("mutagen")
 
@@ -355,7 +356,7 @@ def _write(target: Path, text: str, force: bool, replace_ok: bool = False) -> st
     existed = target.is_file()
     if existed and not (force or replace_ok):
         return "exists"
-    tmp = target.with_name(f".{target.name}.tmp")
+    tmp = temp_path(target)
     note = ""
     try:
         if existed and not made_by_us(target):
@@ -568,12 +569,7 @@ def confirm_update(own: list) -> bool:
     if not sys.stdin.isatty():
         print(dim("    Not asking (no terminal): leaving them alone. Use --yes to add the translations."))
         return False
-    try:
-        with normal_ctrl_c():
-            return input(f"\n  Add the translation to {plural(len(own), 'file')}? [y/N] ").strip().lower() in ("y", "yes")
-    except (EOFError, KeyboardInterrupt):
-        print()
-        return False
+    return confirm(f"Add the translation to {plural(len(own), 'file')}?")
 
 
 def main():
@@ -586,11 +582,11 @@ def main():
     ap.add_argument("--list-missing", action="store_true", help="only list songs without lyrics yet; no fetching")
     ap.add_argument("--dry-run", action="store_true", help="fetch and translate but don't save anything")
     ap.add_argument("--show", action="store_true", help="also print the lyrics side by side here")
-    ap.add_argument("--force", action="store_true", default=None, help="replace lyrics files that already exist (yours are kept as .bak)")
+    ap.add_argument("--force", action=argparse.BooleanOptionalAction, default=None, help="replace lyrics files that already exist (yours are kept as .bak)")
     ap.add_argument("--only-foreign", action="store_true", default=None, help="skip songs whose lyrics are already English (the default)")
     ap.add_argument("--include-english", action="store_true", help="also save lyrics for songs that are already English")
-    ap.add_argument("--no-romanized", action="store_true", help="don't translate lyrics that are already romanized (romaji); "
-                    "by default they're translated too (Korean/Chinese romanization needs Claude)")
+    ap.add_argument("--romanized", action=argparse.BooleanOptionalAction, default=None, help="translate lyrics that are already romanized (romaji), "
+                    "the default (Korean/Chinese romanization needs Claude); --no-romanized leaves them alone")
     ap.add_argument("--layers", metavar="LIST", help="what each line shows: any of original (kanji/hangul), romanization (romaji), "
                     "english, e.g. original,english (default: lyrics.layers, all three)")
     ap.add_argument("--relayer", action="store_true", help="switch the layers of songs that are already done (no lookups, works offline)")
@@ -617,8 +613,10 @@ def main():
     global BACKUP_DIR, MUSIC_ROOT
     MUSIC_ROOT = Path(cfg["music_dir"])
     BACKUP_DIR = resolve(opts["backup_dir"], cfg["music_dir"]) if opts["backup_dir"] else None
-    if args.force:
-        opts["force"] = True
+    if args.force is not None:
+        opts["force"] = args.force
+    if args.romanized is not None:
+        opts["translate_romanized"] = args.romanized
     if args.only_foreign:
         opts["only_foreign"] = True
     if args.include_english:
@@ -636,7 +634,7 @@ def main():
     quiet = args.no_progress
     translator = Translator(opts["translators"], opts["claude_model"])
     options = Options(translate=not args.no_translate, offline=args.offline, only_foreign=opts["only_foreign"],
-                      translate_romanized=opts["translate_romanized"] and not args.no_romanized)
+                      translate_romanized=opts["translate_romanized"])
     show_banner()
 
     # --artist/--title: look up one song that isn't necessarily in your library, print it, done.

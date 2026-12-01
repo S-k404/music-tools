@@ -366,14 +366,17 @@ def flash(msg):
 def run_tool(name: str, args: list) -> int:
     """
     Run one of the scripts in the foreground. Ctrl-C goes to the script (which
-    stops safely); this process ignores it so it can't kill the script mid-write.
+    stops safely); this process only notes it, so it can't kill the script mid-write,
+    and answers 130 (stopped) so nothing carries on to a next step.
     """
-    old = signal.signal(signal.SIGINT, signal.SIG_IGN)
+    stopped = []
+    old = signal.signal(signal.SIGINT, lambda *_: stopped.append(True))
     show_cursor(True)
-    # an ignored Ctrl-C is inherited by the child on macOS/Linux, so reset it there (Windows has no preexec_fn)
+    # whatever is inherited, Ctrl-C starts out plain in the child on macOS/Linux (Windows has no preexec_fn)
     extra = {} if IS_WINDOWS else {"preexec_fn": lambda: signal.signal(signal.SIGINT, signal.SIG_DFL)}
     try:
-        return subprocess.call([sys.executable, str(HERE / SCRIPTS[name]), *args], **extra)
+        code = subprocess.call([sys.executable, str(HERE / SCRIPTS[name]), *args], **extra)
+        return 130 if stopped else code
     finally:
         signal.signal(signal.SIGINT, old)
 
@@ -383,9 +386,17 @@ def run_and_wait(name, args, config):
     extra = ["--config", str(config)] if config else []
     print(dim("$ " + " ".join(shell_quote(a) for a in ["mt", name, *args])) + "\n")
     code = run_tool(name, extra + args)
-    if code not in (0, None):
+    if code == 130:
+        print(yellow("\nStopped."))
+    elif code not in (0, None):
         print(red(f"\nFinished with exit code {code}."))
     pause()
+
+
+def override(flag: str, ticked: bool, setting: bool) -> list:
+    """The option that makes a run match its checkbox when that differs from the saved setting. Leaving the option
+    out would let the setting win, doing what the screen says it won't."""
+    return [] if ticked == bool(setting) else [f"--{flag}" if ticked else f"--no-{flag}"]
 
 
 # ---------------------------------------------------------------- screens
@@ -644,21 +655,19 @@ class App:
             ["Preview only (don't write anything)", False, ""],
         ]
         if include_force:
-            opts.append(["Replace art songs already have", False, "redo everything in scope"])
+            opts.append(["Replace art songs already have", a["force"], "redo everything in scope"])
         states = checklist(title, opts, run_label)
         if states is None:
             return None
         flags = []
         if not states[0]:
             flags.append("--auto")
-        if states[1]:
-            flags.append("--convert-webm")
-        if not states[2]:
-            flags.append("--no-crop")
+        flags += override("convert-webm", states[1], a["convert_webm"])
+        flags += override("crop", states[2], a["crop"])
         if states[3]:
             flags.append("--dry-run")
-        if include_force and states[4]:
-            flags.append("--force")
+        if include_force:
+            flags += override("force", states[4], a["force"])
         return flags
 
     def add_art(self):
@@ -687,11 +696,12 @@ class App:
         scope = self.pick_scope("Find artist pictures", "artist_art")
         if scope is None:
             return
+        force = self.cfg["artist_art"]["force"]
         states = checklist("Find artist pictures · options", [
             ["List artists without a picture only", False, "no downloading, changes nothing"],
             ["Ask me when a name isn't an exact match", True, "off = skip those artists"],
             ["Preview only (don't save anything)", False, ""],
-            ["Replace pictures that already exist", False, ""],
+            ["Replace pictures that already exist", force, ""],
         ], "Start")
         if states is None:
             return
@@ -702,8 +712,7 @@ class App:
             flags.append("--auto")
         if states[2]:
             flags.append("--dry-run")
-        if states[3]:
-            flags.append("--force")
+        flags += override("force", states[3], force)
         run_and_wait("artists", [*scope, *flags], self.explicit)
 
     # ---- lyrics
@@ -711,19 +720,21 @@ class App:
         scope = self.pick_scope("Find lyrics", "lyrics")
         if scope is None:
             return
-        cfg_layers = self.cfg["lyrics"]["layers"]
+        saved = self.cfg["lyrics"]
+        cfg_layers = saved["layers"]
         while True:
             states = checklist("Find lyrics · options", [
                 ["List songs without lyrics only", False, "no fetching, changes nothing"],
                 ["Original writing (kanji / hangul)", "original" in cfg_layers, "off = romanization + English only"],
                 ["Romanization (romaji / pinyin)", "romanization" in cfg_layers, "off = original + English only"],
                 ["English translation", "english" in cfg_layers, "off = original + romanization only"],
-                ["Also save songs that are already English", False, "usually off: only foreign songs need it"],
-                ["Translate lyrics that are already romanized", True, "romaji .lrc files get English added (Korean needs Claude)"],
+                ["Also save songs that are already English", not saved["only_foreign"], "usually off: only foreign songs need it"],
+                ["Translate lyrics that are already romanized", saved["translate_romanized"],
+                 "romaji .lrc files get English added (Korean needs Claude)"],
                 ["Switch layers of finished songs", False, "re-applies the choices above, no lookups"],
                 ["Put your original .lrc back", False, "undoes a translation added earlier (no lookups)"],
                 ["Preview only (don't save anything)", False, ""],
-                ["Replace lyrics files that already exist", False, "your own .lrc files are kept as .bak"],
+                ["Replace lyrics files that already exist", saved["force"], "your own .lrc files are kept as .bak"],
             ], "Start")
             if states is None:
                 return
@@ -738,18 +749,16 @@ class App:
             flags += ["--layers", ",".join(names)]
         if not states[3]:
             flags.append("--no-translate")
-        if states[4]:
-            flags.append("--include-english")
-        if not states[5]:
-            flags.append("--no-romanized")
+        if states[4] == saved["only_foreign"]:
+            flags.append("--include-english" if states[4] else "--only-foreign")
+        flags += override("romanized", states[5], saved["translate_romanized"])
         if states[6]:
             flags.append("--relayer")
         if states[7]:
             flags.append("--restore-lrc")
         if states[8]:
             flags.append("--dry-run")
-        if states[9]:
-            flags.append("--force")
+        flags += override("force", states[9], saved["force"])
         run_and_wait("lyrics", [*scope, *flags], self.explicit)
 
     # ---- tags
@@ -809,10 +818,11 @@ class App:
             if not p:
                 return
             scope = [p]
+        rename = cfg["identify"]["rename"]
         states = checklist("Identify unknown songs · options", [
             ["Only messy / unformatted filenames", True, "leading numbers, web tags, missing artists, etc."],
             ["Only generic / placeholder names", False, "tracks named track01, unknown, audio1, etc."],
-            ["Rename files to Artist - Title", True, "renames audio and companion sidecars"],
+            ["Rename files to Artist - Title", rename, "renames audio and companion sidecars"],
             ["Write the changes", False, "off = preview only"],
         ], "Start")
         if states is None:
@@ -822,10 +832,12 @@ class App:
             args.append("--fix-filenames")
         elif states[1]:
             args.append("--only-misnamed")
-        if states[2]:
-            args.append("--rename")
+        else:
+            args.append("--all")
+        args.append("--rename" if states[2] else "--no-rename")
         if states[3]:
-            if not confirm("Really write tags and rename identified songs?"):
+            if not confirm("Really write tags and rename identified songs?" if states[2]
+                           else "Really write tags into the identified songs?"):
                 return
             args.append("--apply")
         run_and_wait("identify", args, self.explicit)
@@ -883,12 +895,15 @@ class App:
         scope = self.pick_scope("Organize library into Artist/Album folders", "organize")
         if scope is None:
             return
+        saved = self.cfg["organize"]
         opts = [
-            ["Auto-detect albums for loose songs", True, "finds official album instead of Singles"],
-            ["Copy artist picture to the artist folder", True, "folder.jpg + artist.jpg: Jellyfin, Plex, Navidrome"],
-            ["Clean empty folders after moving", True, "removes old empty source folders"],
+            ["Auto-detect albums for loose songs", saved["auto_album"], "finds official album instead of Singles"],
+            ["Copy artist picture to the artist folder", saved["copy_artist_art"],
+             "folder.jpg + artist.jpg: Jellyfin, Plex, Navidrome"],
+            ["Clean empty folders after moving", saved["clean_empty_dirs"], "removes old empty source folders"],
             ["Preview only (dry run)", False, "show what would move without moving anything"],
-            ["Ask Shazam about songs with no artist", True, "songs nobody can name stay where they are"],
+            ["Ask Shazam about songs with no artist", saved["identify_unknown"],
+             "songs nobody can name stay where they are"],
         ]
         chosen = checklist("Organize into Artist/Album folders", opts, "Organize songs", self.status_lines(self.cfg))
         if chosen is None:
@@ -897,14 +912,10 @@ class App:
         args = [*scope]
         if dry_run:
             args.append("--dry-run")
-        if not auto_album:
-            args.append("--no-auto-album")
-        if not copy_art:
-            args.append("--no-artist-art")
-        if not clean:
-            args.append("--no-clean")
-        if not identify:
-            args.append("--no-identify")
+        args += override("auto-album", auto_album, saved["auto_album"])
+        args += override("artist-art", copy_art, saved["copy_artist_art"])
+        args += override("clean", clean, saved["clean_empty_dirs"])
+        args += override("identify", identify, saved["identify_unknown"])
         run_and_wait("organize", args, self.explicit)
 
     # ---- all-in-one run

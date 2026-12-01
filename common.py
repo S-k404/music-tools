@@ -4,6 +4,7 @@ import atexit
 import copy
 import errno
 import functools
+import hashlib
 import http.client
 import importlib.util
 import io
@@ -290,10 +291,19 @@ def save_config(cfg: dict, path: Path) -> None:
     atomic_write(path, "\n".join(lines) + "\n")
 
 
+def temp_path(path: Path, ending: str = ".tmp") -> Path:
+    """A hidden name next to `path` to write through. A name already near the filesystem's length limit can't take
+    any extra characters, so a long one gets a short stand-in made from it."""
+    name = path.name
+    if len((name + ending).encode("utf-8", errors="replace")) > 200:
+        name = hashlib.sha1(name.encode("utf-8", errors="replace")).hexdigest()[:20]
+    return path.with_name(f".{name}{ending}")
+
+
 def atomic_write(path: Path, data) -> None:
     """Write str/bytes to `path` through a hidden temp file, so a crash never leaves half a file.
     The temp file is removed if the write fails; the error (OSError) is left for the caller."""
-    tmp = path.with_name(f".{path.name}.tmp")
+    tmp = temp_path(path)
     try:
         if isinstance(data, str):
             tmp.write_text(data, encoding="utf-8")
@@ -491,6 +501,20 @@ def folder_problem(path) -> str:
         return f"can't read {p}: {e.strerror or e}"
 
 
+def require_places(paths) -> None:
+    """Stop with the reason when not one of the files or folders to work on can be used (an unplugged drive, a typo),
+    instead of finishing "successfully" having looked at nothing. When only some are missing, find_audio skips them."""
+    paths = [Path(p).expanduser() for p in paths]
+    problems = []
+    for p in paths:
+        why = "" if p.is_file() else folder_problem(p)
+        if not why:
+            return
+        problems.append(f"{p}:\n  {why}")
+    if problems:
+        sys.exit("Can't use " + "\nCan't use ".join(problems))
+
+
 _hinted = set()
 
 
@@ -639,6 +663,24 @@ def normal_ctrl_c():
         yield
     finally:
         signal.signal(signal.SIGINT, old)
+
+
+def ask_line(prompt: str) -> str:
+    """A typed answer, or "" when there's nothing to read (no keyboard, Ctrl-D) or Ctrl-C is pressed:
+    every question treats that as "no", so a run never ends in a traceback or waits through Ctrl-C."""
+    try:
+        with normal_ctrl_c():
+            return input(prompt).strip()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return ""
+
+
+def confirm(question: str, indent: str = "\n  ") -> bool:
+    """A yes/no question that only a person at a keyboard can answer yes to."""
+    if not sys.stdin.isatty():
+        return False
+    return ask_line(f"{indent}{question} [y/N] ").lower() in ("y", "yes")
 
 
 # ---------------------------------------------------------------- run logs

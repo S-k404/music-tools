@@ -56,7 +56,7 @@ from pathlib import Path
 
 from common import (LOG_DIR, STOP, atomic_write, bold, dim, find_audio, fit, folder_problem, green, heading,
                     install_stop_handler, load_config, log, plural, progress, red, require, resolve, section,
-                    start_log, text_width, yellow)
+                    start_log, text_width, yellow, confirm)
 
 require("mutagen")
 
@@ -611,12 +611,6 @@ def save_removed_list(removed: list) -> Path:
     return path
 
 
-def confirm(question: str) -> bool:
-    if not sys.stdin.isatty():
-        return False
-    return input(f"\n  {question} [y/N] ").strip().lower() in ("y", "yes")
-
-
 def remove_and_report(plans: list, root: Path, assume_yes: bool, describe) -> int:
     """Ask, remove what the plans say (to the Trash on a Mac), and say what happened. `describe(n)` names n copies."""
     count = sum(len(p.delete) for p in plans)
@@ -661,7 +655,10 @@ def pick_copies(groups: list, root: Path, preticked: set):
         options = [[fit_end(shown_path(m.path, root), width), on,
                     f"{where_is(m.path, root)} · {mmss(m.duration)} · {human_size(m.size)}"]
                    for (_, m), on in zip(rows, ticked)]
-        states = checklist("Duplicate songs · tick the copies to delete", options, "Delete the ticked copies", header)
+        try:
+            states = checklist("Duplicate songs · tick the copies to delete", options, "Delete the ticked copies", header)
+        except KeyboardInterrupt:   # Ctrl-C means the same as backing out
+            return None
         if states is None:
             return None
         ticked = list(states)

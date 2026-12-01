@@ -30,7 +30,8 @@ from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from common import DEFAULTS, STOP, find_audio, start_log, install_stop_handler, load_config, log, progress, require
+from common import (DEFAULTS, STOP, find_audio, start_log, install_stop_handler, load_config, log, progress, require,
+                    ask_line, require_places)
 
 require("mutagen")
 
@@ -672,6 +673,7 @@ Examples:
     parser.add_argument("paths", nargs="*", help="files/folders to scan (default: music_dir from the config)")
     parser.add_argument("--config", help="path to a config.toml")
     parser.add_argument("--apply", action="store_true", help="write changes to disk (default is a dry-run preview)")
+    parser.add_argument("--yes", action="store_true", help="Don't ask before changing the whole library")
     parser.add_argument("--title-mode", choices=["stem", "parsed", "auto"],
                         help="'auto' (clean titles, full context for live sets), 'stem' (whole filename) or 'parsed'")
     parser.add_argument("--album-mode", choices=["folder", "clear", "title", "keep"],
@@ -714,6 +716,7 @@ Examples:
         log(f"Using config {cfg['_path']}")
 
     paths = [Path(p) for p in args.paths] or [Path(cfg["music_dir"])]
+    require_places(paths)
     if args.set_artist is not None and not opts["set_artist"]:
         sys.exit("--set-artist needs a name.")
     if opts["set_artist"] and not args.paths and not args.filter:
@@ -721,11 +724,11 @@ Examples:
 
     # Safety guard: applying to the whole library without a filter needs confirmation
     whole_library = not args.paths or any(p.resolve() == Path(cfg["music_dir"]).resolve() for p in paths)
-    if opts["dry_run"] is False and whole_library and not args.filter and not args.only_severe:
+    if opts["dry_run"] is False and whole_library and not args.filter and not args.only_severe and not args.yes:
         print("\n[!] CAUTION: You are about to modify tags across your ENTIRE library:")
         print(f"    Path: {cfg['music_dir']}")
         print("    This will rewrite tags and remove MusicBrainz IDs from ALL matched files.")
-        if input("    Type 'YES' to continue: ").strip() != "YES":
+        if ask_line("    Type 'YES' to continue: ") != "YES":
             print("Aborted. No files were modified.")
             sys.exit(0)
 

@@ -51,8 +51,8 @@ import sys
 from pathlib import Path
 from typing import List, Tuple
 
-from common import (HERE, bold, cyan, dim, folder_problem, green, heading, load_config, log, plural,
-                    red, yellow)
+from common import (HERE, bold, cyan, dim, folder_problem, green, heading, load_config, log, plural, red, yellow,
+                    confirm, require_places)
 from interactive import run_tool
 
 
@@ -92,12 +92,6 @@ CHANGES = {
 def change_kind(tool_id: str, tool_args: list) -> str:
     """Which CHANGES entry a step falls under: the two duplicate steps run the same tool with different rules."""
     return "dedupe" if tool_id == "duplicates" and "--delete" in tool_args else tool_id
-
-
-def confirm(question: str) -> bool:
-    if not sys.stdin.isatty():
-        return False
-    return input(f"  {question} [y/N] ").strip().lower() in ("y", "yes")
 
 
 def wants_chooser(args, parser) -> bool:
@@ -140,6 +134,7 @@ def main(argv: list = None) -> int:
 
     extra_config = ["--config", str(args.config)] if args.config else []
     extra_paths = list(args.paths)
+    require_places(args.paths or [load_config(args.config)["music_dir"]])
     work = None   # what the tidy step would do, once looked at
 
     if wants_chooser(args, parser):
@@ -270,7 +265,8 @@ def main(argv: list = None) -> int:
         code = run_tool(tool_id, tool_args)
         results.append((title, code))
         if code in (130, 2):  # 130 = Ctrl-C (SIGINT), 2 = argument/usage error
-            log(yellow(f"\nStep '{title}' cancelled or syntax error (exit {code}). Aborting pipeline.\n"))
+            why = "Stopped" if code == 130 else f"Step '{title}' didn't understand its options"
+            log(yellow(f"\n{why}: the remaining steps were not run.\n"))
             break
         elif code not in (0, None):
             log(yellow(f"\nStep '{title}' completed with warnings or unresolved items (exit {code}). Continuing pipeline...\n"))
@@ -282,13 +278,21 @@ def main(argv: list = None) -> int:
             status = green("✓ Done")
         elif code == 1:
             status = yellow("~ Done (with warnings/notices)")
+        elif code == 130:
+            status = yellow("■ Stopped")
         else:
             status = red(f"✗ Failed (exit {code})")
             all_ok = False
         log(f"  {status}  {title}")
 
+    if any(code == 130 for _, code in results):
+        return 130
     return 0 if all_ok else 1
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except KeyboardInterrupt:   # Ctrl-C while looking at the library or between steps
+        log(yellow("\n  Stopped.\n"))
+        sys.exit(130)

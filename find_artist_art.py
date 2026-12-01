@@ -51,9 +51,10 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from common import (STOP, atomic_write, bold, clean_path, cyan, dim, fetch_url, find_audio, fit, folder_problem, green, heading, install_stop_handler,
-                    load_config, log, normal_ctrl_c, pink, plural, progress, red, require, resolve, section, shell_quote,
-                    start_log, subprocess_text, text_width, windows_safe, yellow, ytdlp_command)
+from common import (STOP, atomic_write, bold, clean_path, cyan, dim, fetch_url, find_audio, fit, folder_problem,
+                    green, heading, install_stop_handler, load_config, log, normal_ctrl_c, pink, plural, progress,
+                    red, require, resolve, section, shell_quote, start_log, subprocess_text, text_width, windows_safe,
+                    yellow, ytdlp_command, require_places)
 
 require("mutagen", "PIL")
 
@@ -921,7 +922,7 @@ def main():
     ap.add_argument("--write-missing", metavar="FILE", help="after the run, write the artists still without a picture to FILE as 'Artist |' lines, ready to fill in for --from-file")
     ap.add_argument("--list-missing", action="store_true", help="only list artists without a picture; no downloading")
     ap.add_argument("--dry-run", action="store_true", help="look artists up but don't save anything")
-    ap.add_argument("--force", action="store_true", default=None, help="replace pictures that already exist")
+    ap.add_argument("--force", action=argparse.BooleanOptionalAction, default=None, help="replace pictures that already exist")
     ap.add_argument("--auto", action="store_true", help="never ask (the default); artists without an exact match are listed as not found")
     ap.add_argument("--ask", action="store_true", help="let me pick from the closest artists when there is no exact match (they are often the wrong artist)")
     ap.add_argument("--no-cover-fallback", action="store_true",
@@ -938,8 +939,8 @@ def main():
     if args.placement:
         opts["placement"] = args.placement
     homes = artist_homes(cfg["music_dir"]) if opts["placement"] == "artist_folder" else None
-    if args.force:
-        opts["force"] = True
+    if args.force is not None:
+        opts["force"] = args.force
     workers = max(1, min(64, args.workers or cfg["workers"]))
     quiet = args.no_progress
     heading("Artist pictures", "from Deezer" if not args.list_missing else "artists without a picture")
@@ -984,6 +985,7 @@ def main():
             manual = {jobs[0].name: args.image}
     else:
         paths = args.paths or [resolve(f, cfg["music_dir"]) for f in opts["folders"]]
+        require_places(paths)
         files = list(find_audio(paths, AUDIO_EXTS | UNSUPPORTED_EXTS))
         fact("Songs", f"{len(files)} in {plural(len(paths), 'folder')}")
         jobs = collect(files, workers, quiet)

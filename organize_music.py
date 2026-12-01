@@ -673,10 +673,10 @@ def main(argv: list = None) -> int:
     parser.add_argument("--dry-run", action="store_true", help="Preview what would be moved without moving anything")
     parser.add_argument("--fallback-artist", help="Folder name when artist cannot be found (default: Unknown Artist)")
     parser.add_argument("--fallback-album", help="Folder name when album cannot be found (default: Singles; '' for flat)")
-    parser.add_argument("--no-auto-album", action="store_true", help="Do not search online for missing album names")
-    parser.add_argument("--no-artist-art", action="store_true", help="Do not copy artist picture to folder.jpg and artist.jpg")
-    parser.add_argument("--no-clean", action="store_true", help="Do not clean empty source directories")
-    parser.add_argument("--no-identify", action="store_true", help="Do not ask Shazam about songs with no artist")
+    parser.add_argument("--auto-album", action=argparse.BooleanOptionalAction, default=None, help="Search online for missing album names")
+    parser.add_argument("--artist-art", action=argparse.BooleanOptionalAction, default=None, help="Copy the artist picture to folder.jpg and artist.jpg")
+    parser.add_argument("--clean", action=argparse.BooleanOptionalAction, default=None, help="Remove source folders that end up empty")
+    parser.add_argument("--identify", action=argparse.BooleanOptionalAction, default=None, help="Ask Shazam about songs with no artist")
     parser.add_argument("--move-unknown", action="store_true",
                         help="File songs with no known artist under the fallback artist instead of leaving them")
     parser.add_argument("--no-progress", action="store_true", help="Hide progress bar")
@@ -690,11 +690,15 @@ def main(argv: list = None) -> int:
 
     fallback_artist = args.fallback_artist or org_cfg.get("fallback_artist", "Unknown Artist")
     fallback_album = args.fallback_album if args.fallback_album is not None else org_cfg.get("fallback_album", "Singles")
-    auto_album = not args.no_auto_album and org_cfg.get("auto_album", True)
-    copy_artist_art = not args.no_artist_art and org_cfg.get("copy_artist_art", True)
-    clean_empty = not args.no_clean and org_cfg.get("clean_empty_dirs", True)
+
+    def chosen(flag, key: str) -> bool:  # an option on the command line wins over the setting
+        return org_cfg.get(key, True) if flag is None else flag
+
+    auto_album = chosen(args.auto_album, "auto_album")
+    copy_artist_art = chosen(args.artist_art, "copy_artist_art")
+    clean_empty = chosen(args.clean, "clean_empty_dirs")
     workers = int(cfg.get("workers", 8))
-    identify = not args.no_identify and org_cfg.get("identify_unknown", True)
+    identify = chosen(args.identify, "identify_unknown")
     move_unknown = args.move_unknown or org_cfg.get("move_unknown", False)
     ident_cfg = cfg.get("identify", {})
 

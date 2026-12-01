@@ -377,5 +377,53 @@ class DuplicatesScreenTests(MenuCase):
         self.run_screen(None, scope=None)
         self.assertEqual(self.runs_of("run_and_wait"), [])
 
+class CheckboxTests(MenuCase):
+    """A box that is ticked or unticked has to win over the saved setting behind it."""
+
+    def run_options(self, screen, *changes, settings=""):
+        """Open a screen, flip the numbered boxes from how they start, and return the command it runs."""
+        self.config.write_text(f"music_dir = {json.dumps(str(self.dir))}\n{settings}", encoding="utf-8")
+        self.runs.clear()
+
+        def fake_checklist(title, options, run_label, header=()):
+            states = [o[1] for o in options]
+            for i in changes:
+                states[i] = not states[i]
+            return states
+
+        with mock.patch.object(self.app, "pick_scope", return_value=[]), \
+                mock.patch.object(interactive, "menu", return_value=0), \
+                mock.patch.object(interactive, "confirm", return_value=True), \
+                mock.patch.object(interactive, "checklist", side_effect=fake_checklist):
+            getattr(self.app, screen)()
+        (_, tool, args, _), = [r for r in self.runs if r[0] == "run_and_wait"]
+        return args
+
+    def test_unticking_rename_does_not_rename(self):
+        self.assertIn("--rename", self.run_options("identify_music"))
+        args = self.run_options("identify_music", 2, 3)
+        self.assertIn("--no-rename", args)
+        self.assertNotIn("--rename", args)
+        self.assertIn("--apply", args)
+
+    def test_unticking_both_filters_checks_every_song(self):
+        self.assertIn("--all", self.run_options("identify_music", 0))
+
+    def test_a_setting_that_is_on_can_be_unticked_off(self):
+        on = "[album_art]\nforce = true\nconvert_webm = true\n"
+        self.assertEqual(self.run_options("add_art", settings=on), [])
+        self.assertEqual(self.run_options("add_art", 1, 4, settings=on), ["--no-convert-webm", "--no-force"])
+        self.assertEqual(self.run_options("artists", 3, settings="[artist_art]\nforce = true\n"), ["--no-force"])
+        self.assertEqual(self.run_options("lyrics", 9, settings="[lyrics]\nforce = true\n"), ["--no-force"])
+
+    def test_a_setting_that_is_off_can_be_ticked_on(self):
+        off = "[album_art]\ncrop = false\n"
+        self.assertEqual(self.run_options("add_art", 2, settings=off), ["--crop"])
+        self.assertEqual(self.run_options("organize", 0, settings="[organize]\nauto_album = false\n"),
+                         ["--auto-album"])
+        self.assertEqual(self.run_options("lyrics", 5, settings="[lyrics]\ntranslate_romanized = false\n"),
+                         ["--romanized"])
+
+
 if __name__ == "__main__":
     unittest.main()

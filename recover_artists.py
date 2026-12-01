@@ -160,6 +160,8 @@ def resolve(metas: dict, music_dir: Path, fallback_artist: str = "Unknown Artist
         meta, match = metas[path], matches.get(path)
         if match and match.status == "ERROR":
             meta["why"] = "couldn't ask Shazam this time (rate limited or offline): run again later"
+        elif match and match.status == "UNREADABLE":
+            meta["why"] = "its audio couldn't be read (damaged file?)"
         elif match and sure_enough(match, path.stem, tolerance, min_confidence):
             meta["artist"] = usual_spelling(match.proposed_artist, spellings)
             meta["artist_from"], meta["write"] = "shazam", True

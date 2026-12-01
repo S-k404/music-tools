@@ -35,7 +35,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from common import (HERE, LOG_DIR, STOP, atomic_write, dim, folder_problem, green, heading, install_stop_handler,
-                    load_config, log, plural, red, resolve, section, start_log, yellow)
+                    load_config, log, plural, red, resolve, section, start_log, yellow, confirm)
 from lyrics_lang import norm
 
 AUDIO = {".mp3", ".m4a", ".mp4", ".flac", ".ogg", ".opus", ".wav", ".aac", ".webm"}
@@ -537,12 +537,6 @@ def skip_folders(cfg: dict) -> list:
         skip.append(resolve(cfg["lyrics"]["backup_dir"], root))
     skip += [Path(root) / name for name in cfg["layout"]["ignore"]]
     return skip
-
-
-def confirm(question: str) -> bool:
-    if not sys.stdin.isatty():
-        return False
-    return input(f"\n  {question} [y/N] ").strip().lower() in ("y", "yes")
 
 
 def main():

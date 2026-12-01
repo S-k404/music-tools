@@ -39,7 +39,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from common import (HERE, IS_WINDOWS, STOP, fetch_url, find_audio, install_hint, install_stop_handler, load_config, log,
-                    normal_ctrl_c, progress, require, resolve, shell_quote, start_log, subprocess_text, ytdlp_command)
+                    normal_ctrl_c, progress, require, require_places, resolve, shell_quote, start_log, subprocess_text,
+                    temp_path, ytdlp_command)
 
 require("mutagen", "PIL")
 
@@ -410,7 +411,7 @@ def convert_webm(path: Path):
         out = path.with_suffix(ext)
         if out.exists():
             return None, f"{out.name} already exists, not overwriting it"
-        tmp = out.with_name(f".{out.stem}.converting{ext}")
+        tmp = temp_path(out.with_suffix(""), f".converting{ext}")
         r = subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(path), "-map", "0:a:0", "-c:a", "copy",
                             "-map_metadata", "0", str(tmp)], timeout=1800, **subprocess_text())
         if r.returncode != 0:
@@ -441,13 +442,13 @@ def main():
     ap.add_argument("--config", help="path to a config.toml")
     ap.add_argument("--list-missing", action="store_true", help="only list songs without art")
     ap.add_argument("--dry-run", action="store_true", help="find art but don't write it")
-    ap.add_argument("--force", action="store_true", default=None, help="replace art that's already there")
+    ap.add_argument("--force", action=argparse.BooleanOptionalAction, default=None, help="replace art that's already there")
     ap.add_argument("--url", help="use this YouTube link/ID for the given song (implies --force)")
     ap.add_argument("--retry", action="store_true", help=f"re-run the songs listed in {FAILED_LIST.name}")
-    ap.add_argument("--convert-webm", action="store_true", default=None,
+    ap.add_argument("--convert-webm", action=argparse.BooleanOptionalAction, default=None,
                     help="convert .webm files to .opus (no quality loss) so they can hold art")
     ap.add_argument("--auto", action="store_true", help="never ask; skip songs without an exact match")
-    ap.add_argument("--no-crop", action="store_true", help="keep 16:9 thumbnails instead of cropping square")
+    ap.add_argument("--crop", action=argparse.BooleanOptionalAction, default=None, help="crop covers to a square (--no-crop keeps the 16:9 thumbnail)")
     ap.add_argument("--min-match", type=float, help="0-1, how closely a title must match to auto-accept (default 1.0)")
     ap.add_argument("--workers", type=int, choices=range(1, 65), metavar="1-64", help="parallel searches/downloads")
     ap.add_argument("--no-progress", action="store_true", help="hide progress bars")
@@ -456,12 +457,9 @@ def main():
     cfg = load_config(args.config)
     start_log("album-art", cfg)
     opts = dict(cfg["album_art"])
-    if args.force:
-        opts["force"] = True
-    if args.convert_webm:
-        opts["convert_webm"] = True
-    if args.no_crop:
-        opts["crop"] = False
+    for name in ("force", "convert_webm", "crop"):
+        if getattr(args, name) is not None:
+            opts[name] = getattr(args, name)
     if args.min_match is not None:
         if not 0 <= args.min_match <= 1:
             sys.exit("--min-match must be between 0 and 1")
@@ -484,6 +482,7 @@ def main():
     paths = args.paths or [resolve(f, cfg["music_dir"]) for f in opts["folders"]]
     if cfg.get("_path"):
         log(f"Using config {cfg['_path']}")
+    require_places(paths)
     files = list(find_audio(paths, AUDIO_EXTS | UNSUPPORTED_EXTS))
     unsupported = {p: f"{p.suffix} can't hold cover art (use --convert-webm)" if p.suffix.lower() == ".webm"
                    else f"{p.suffix} can't hold cover art (convert to m4a/mp3/flac first)"
