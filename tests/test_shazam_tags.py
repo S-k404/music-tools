@@ -13,6 +13,8 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 import mutagen
+from mutagen.id3 import TPE1, TSOP, TXXX, UFID
+from mutagen.mp4 import AtomDataType, MP4FreeForm
 
 import identify_music as ident
 
@@ -112,6 +114,77 @@ class WritingTests(unittest.TestCase):
         for name in ("artist", "album", "date", "genre", "tracknumber", "title"):
             self.assertEqual(after.get(name), before.get(name), name)
         self.assertIn("No identify undo file", out.getvalue())
+
+    def every_tag(self, path):
+        tags = mutagen.File(path).tags
+        return {k: repr(tags[k]) for k in tags.keys()} if tags is not None else {}
+
+    def add_picard_tags(self, path):
+        """What Picard writes, plus values the old undo lost: a second artist and the number of tracks."""
+        audio = mutagen.File(path)
+        if audio.tags is None:
+            audio.add_tags()
+        tags, kind = audio.tags, ident.tag_kind(audio)
+        if kind == "vorbis":
+            tags["artist"] = ["First", "Second"]
+            tags["MUSICBRAINZ_TRACKID"] = ["abc"]
+            tags["musicbrainz_artistid"] = ["one", "two"]
+            tags["acoustid_id"] = ["ac"]
+        elif kind == "id3":
+            tags.setall("TPE1", [TPE1(encoding=3, text=["First", "Second"])])
+            tags.add(TXXX(encoding=1, desc="MusicBrainz Album Id", text=["one", "two"]))
+            tags.add(TXXX(encoding=3, desc="Acoustid Id", text=["ac"]))
+            tags.add(UFID(owner="http://musicbrainz.org", data=b"\x00track"))
+            tags.add(TSOP(encoding=3, text=["Sort, Name"]))
+        else:
+            tags["\xa9ART"] = ["First", "Second"]
+            tags["trkn"] = [(3, 12)]
+            tags["----:com.apple.iTunes:MusicBrainz Track Id"] = [MP4FreeForm(b"abc")]
+            tags["----:com.apple.iTunes:Acoustid Id"] = [MP4FreeForm(b"a", dataformat=AtomDataType.IMPLICIT),
+                                                        MP4FreeForm(b"b")]
+        audio.save()
+
+    def undo(self, record):
+        (self.dir / "identify_undo_1.json").write_text(ident.json.dumps({"actions": [record]}), encoding="utf-8")
+        with mock.patch.object(ident, "LOG_DIR", self.dir), contextlib.redirect_stdout(io.StringIO()) as out:
+            code = ident.undo_last_identify_run()
+        return code, out.getvalue()
+
+    def test_undo_brings_back_removed_picard_tags_and_every_value(self):
+        for ext in ("flac", "mp3", "m4a", "wav", "aiff"):
+            with self.subTest(ext=ext):
+                path = self.song(f"p.{ext}")
+                self.add_picard_tags(path)
+                before = self.every_tag(path)
+                record = self.apply(path, status="MISLABELED")
+                self.assertFalse([k for k in self.every_tag(path) if "musicbrainz" in k.lower()])
+                code, out = self.undo(record)
+                self.assertEqual(code, 0, out)
+                self.assertEqual(self.every_tag(path), before)
+
+    def test_undoing_a_rename_leaves_the_tags_alone(self):
+        path = self.song("a.flac")
+        self.add_picard_tags(path)
+        local = ident.read_local_info(path)
+        item = ident.MatchEvaluation(local=local, catalog=ident.CatalogTrackInfo(title="Song", artist="A"),
+                                     status="CONFIRMED", confidence=1.0, duration_diff=0.0, detail="",
+                                     proposed_title="Song", proposed_artist="A", proposed_filename="b.flac")
+        ok, record, _ = ident.apply_tags_and_rename(item, update_tags=False)
+        self.assertTrue(ok)
+        audio = mutagen.File(self.dir / "b.flac")
+        audio["artist"] = ["Typed in since"]
+        audio.save()
+        self.assertEqual(self.undo(record)[0], 0)
+        self.assertEqual(mutagen.File(path)["artist"], ["Typed in since"])
+
+    def test_tags_that_cannot_be_restored_are_reported_and_the_undo_file_is_kept(self):
+        path = self.song("a.flac", artist="Channel")
+        record = self.apply(path)
+        path.write_bytes(b"not audio any more")
+        code, out = self.undo(record)
+        self.assertEqual(code, 1)
+        self.assertIn("Failed to restore the tags of a.flac", out)
+        self.assertTrue((self.dir / "identify_undo_1.json").exists())
 
     def test_lyrics_with_brackets_in_the_name_move_with_the_song(self):
         path = self.song("Song [x].flac")

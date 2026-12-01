@@ -13,6 +13,10 @@
 - The undo file is written before the first change and after every song, including a song whose tags were written
   but couldn't be renamed. A missing `logs` folder no longer loses it.
 - `identify` ends with exit code 1 when some songs couldn't be asked about.
+- `identify --undo` puts back every tag the apply changed or removed, including the MusicBrainz / AcoustID
+  tags, second and later values (a second artist, say) and the number of tracks in `.m4a`. A rename
+  on its own is undone without touching tags, and tags that can't be restored are now reported instead of
+  passed over. Runs made before this change didn't record the removed tags, so those can't be brought back.
 
 **The `mt` command**
 

@@ -475,7 +475,7 @@ mt identify "/path/to/Folder" --apply    # identify those songs, write tags and 
 mt fix-names                             # preview: only messy or unformatted filenames
 mt identify --only-misnamed              # only generic names (track01, unknown, plain numbers)
 mt identify --all --min-confidence 0.9   # check every file, accept only strong matches
-mt identify --undo                       # put back what the latest run changed
+mt identify --undo                       # put back the names and tags the latest run changed or removed
 ```
 
 | Option | Effect |

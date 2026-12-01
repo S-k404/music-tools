@@ -35,7 +35,9 @@ Usage:
 
 import argparse
 import asyncio
+import base64
 import copy
+import io
 import json
 import os
 import re
@@ -67,7 +69,7 @@ import mutagen
 from mutagen import File as MutagenFile
 from mutagen.id3 import (ID3, TALB, TCON, TDRC, TIT2, TPE1, TPE2, TPOS, TRCK,
                          ID3NoHeaderError)
-from mutagen.mp4 import MP4
+from mutagen.mp4 import MP4, MP4FreeForm
 
 from artist_guess import key, is_placeholder
 from fix_album_art import clean_text, word_list
@@ -735,6 +737,64 @@ def _set_tag(tags: Any, kind: str, name: str, value: Optional[str]) -> None:
         tags[name] = [str(value)]
 
 
+def _pack(value: Any) -> Any:
+    """One MP4 value as JSON: text and numbers as they are, raw bytes and number pairs labelled."""
+    if isinstance(value, MP4FreeForm):
+        return {"bytes": base64.b64encode(value).decode("ascii"), "format": int(value.dataformat),
+                "version": value.version}
+    return {"pair": list(value)} if isinstance(value, tuple) else value
+
+
+def _unpack(value: Any) -> Any:
+    if not isinstance(value, dict):
+        return value
+    if "pair" in value:
+        return tuple(value["pair"])
+    return MP4FreeForm(base64.b64decode(value["bytes"]), dataformat=value["format"], version=value["version"])
+
+
+def save_tags(tags: Any, kind: str, names: List[str]) -> Dict[str, Any]:
+    """
+    Exactly what these tags hold now (every value, or nothing at all), in a form the undo file can keep.
+    restore_tags() puts it back.
+    """
+    saved: Dict[str, Any] = {"kind": kind, "names": list(dict.fromkeys(names))}
+    if kind == "id3":   # frames are of many types: keep them in ID3's own format
+        box = ID3()
+        for name in saved["names"]:
+            for frame in tags.getall(name):
+                box.add(frame)
+        out = io.BytesIO()
+        box.save(out, padding=lambda info: 0)
+        saved["frames"] = base64.b64encode(out.getvalue()).decode("ascii")
+    elif kind == "vorbis":   # a list of (name, value): a tag with several values has several entries
+        wanted = {name.lower() for name in saved["names"]}
+        saved["values"] = [[name, value] for name, value in tags if name.lower() in wanted]
+    else:   # mp4
+        saved["values"] = {name: [_pack(v) for v in tags[name]] for name in saved["names"] if name in tags}
+    return saved
+
+
+def restore_tags(tags: Any, saved: Dict[str, Any]) -> None:
+    """Make the tags named in `saved` hold what they held then; one the song didn't have is removed."""
+    kind, names = saved["kind"], saved["names"]
+    if kind == "id3":
+        for name in names:
+            tags.delall(name)
+        for frame in ID3(io.BytesIO(base64.b64decode(saved["frames"]))).values():
+            tags.add(frame)
+        return
+    for name in names:
+        if name in tags:
+            del tags[name]
+    if kind == "vorbis":
+        for name, value in saved["values"]:
+            tags.append((name, value))
+    else:
+        for name, values in saved["values"].items():
+            tags[name] = [_unpack(v) for v in values]
+
+
 def new_tag_values(item: "MatchEvaluation", album_artist: Optional[str]) -> Dict[str, str]:
     """
     What to write for this match. Title and artist always. The album (with its track number, year and genre) only
@@ -779,6 +839,7 @@ def apply_tags_and_rename(
         "original_path": str(local.path),
         "new_path": str(local.path),
         "sidecar_moves": [],
+        "saved_tags": {},   # filled in once the tags are written: exactly what they held before
         "original_tags": {
             "title": local.title,
             "artist": local.artist,
@@ -808,16 +869,19 @@ def apply_tags_and_rename(
                 undo_record["original_tags"]["artist"] = _tag_value(tags, names["artist"])
                 album_artist = _tag_value(tags, names["albumartist"])
                 undo_record["original_tags"]["albumartist"] = album_artist
-                for field_name, value in new_tag_values(eval_item, album_artist).items():
+                values = new_tag_values(eval_item, album_artist)
+                items = list(tags.items()) if kind == "id3" else [(k, None) for k in tags.keys()]
+                picard = [k for k, frame in items if is_picard_key(kind, k, frame)] if clear_picard else []
+                saved = save_tags(tags, kind, [names[f] for f in values] + picard)
+                for field_name, value in values.items():
                     _set_tag(tags, kind, names[field_name], value)
-                if clear_picard:
-                    for k, frame in list(tags.items()) if kind == "id3" else [(k, None) for k in list(tags.keys())]:
-                        if is_picard_key(kind, k, frame):
-                            if kind == "id3":
-                                tags.delall(k)
-                            else:
-                                del tags[k]
+                for k in picard:
+                    if kind == "id3":
+                        tags.delall(k)
+                    else:
+                        del tags[k]
                 audio.save()
+                undo_record["saved_tags"] = saved
                 undo_record["tags_written"] = True
                 actions.append(f"Updated tags: '{eval_item.proposed_artist} - {eval_item.proposed_title}'")
         except Exception as e:
@@ -912,19 +976,28 @@ def undo_last_identify_run() -> int:
             target_audio = orig_p if orig_p.exists() else curr_p
 
         # 3. Restore original tags
-        orig_tags = act.get("original_tags", {})
-        if target_audio.exists() and orig_tags:
+        saved = act.get("saved_tags")   # {} = no tags were written; None = a record without it (older, or artists only)
+        orig_tags = act.get("original_tags", {}) if saved is None else {}
+        if target_audio.exists() and (saved or orig_tags):
             try:
                 audio = MutagenFile(target_audio)
-                if audio is not None and audio.tags is not None:
-                    kind = tag_kind(audio)
+                if audio is None:
+                    raise ValueError("it can no longer be read as audio")
+                if audio.tags is None:
+                    audio.add_tags()
+                kind = tag_kind(audio)
+                if saved:
+                    restore_tags(audio.tags, saved)
+                else:
                     # a tag the file didn't have before (None in the record) is removed again, not left behind
                     for field_name, name in TAG_NAMES.get(kind, {}).items():
                         if field_name in orig_tags:
                             _set_tag(audio.tags, kind, name, orig_tags[field_name])
-                    audio.save()
-            except Exception:
-                pass
+                audio.save()
+            except Exception as e:
+                print(red(f"✗ Failed to restore the tags of {target_audio.name}: {e}"))
+                errors += 1
+                continue
 
         restored += 1
 
