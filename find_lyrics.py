@@ -32,6 +32,7 @@ Usage:
   python3 find_lyrics.py --only-foreign         # skip songs that are already in English
   python3 find_lyrics.py "song.flac" --lyrics "song.txt"    # use the lyrics in this file
   python3 find_lyrics.py --offline              # only use lyrics you already have
+  python3 find_lyrics.py --recheck              # look again for songs not found before
   python3 find_lyrics.py --artist X --title Y   # look up a song that isn't a file; prints, doesn't save
   python3 find_lyrics.py --no-translate         # original + romanization only
 """
@@ -55,6 +56,7 @@ from common import (HERE, STOP, atomic_write, bold, dim, find_audio, fit, folder
 require("mutagen")
 
 
+from artist_guess import GENERIC_FOLDERS, from_filename, is_placeholder
 from fix_album_art import AUDIO_EXTS, clean_text, read_tags
 from fix_misidentified_tags import parse_filename
 from lyrics_fetch import Lyrics, LyricsError, NotFound, fetch, first_artist, tidy_title
@@ -114,10 +116,12 @@ def load_song_info(job: Job) -> None:
     tags = read_tags(path, keep_file=True)  # one mutagen read covers tags, duration and embedded lyrics
     job.tagfile = tags["file"]
     artist, title = job.artist or tags["artist"].strip(), job.title or tags["title"].strip()
+    if is_placeholder(artist):   # "Unknown Artist" is not somebody to search for
+        artist = ""
     if not (artist and title):
-        parsed = parse_filename(clean_text(path.stem))
-        if parsed["pattern"] == "artist_dash_title":
-            artist, title = artist or parsed["artist"], title or parsed["title"]
+        named, song = from_filename(path.stem)
+        if named:
+            artist, title = artist or named, title or song
     job.artist, job.title = artist, title or clean_text(path.stem)
     job.duration = job.duration or tags["duration"]
 
@@ -207,8 +211,11 @@ def query_variants(job: Job) -> list:
             # name), so it's worth pairing with the cleaned title too, not just the raw tag artist
             add(parsed["artist"], clean(parsed["title"]))
     add(first_artist(job.artist), clean(job.title))
-    if not job.artist and job.path.is_file() and job.path.parent.name:
-        add(job.path.parent.name, clean(job.title))  # library folders are usually named after the artist
+    if not job.artist and job.path.is_file():
+        # library folders are usually named after the artist ("Artist/Singles/song": skip the generic ones)
+        folder = next((p.name for p in (job.path.parent, job.path.parent.parent)
+                       if p.name.casefold() not in GENERIC_FOLDERS), "")
+        add(folder, clean(job.title))
     return out[:6]
 
 
@@ -591,6 +598,8 @@ def main():
                     "translation to your .lrc, undoing that (no lookups, works offline; combine with --dry-run to preview)")
     ap.add_argument("--limit", type=int, metavar="N", help="only do the first N songs that need it (good for a trial run)")
     ap.add_argument("--report", metavar="FILE", help="save the not-found/failed list (path + reason, one per line) as a plain text file")
+    ap.add_argument("--recheck", action="store_true", help="look again for songs an earlier run didn't find "
+                    f"(otherwise they are skipped for {NOT_FOUND_RECHECK_DAYS} days)")
     ap.add_argument("--yes", action="store_true", help="don't ask before adding translations to your existing .lrc files")
     ap.add_argument("--lyrics", metavar="FILE", help="use the lyrics in this .lrc/.txt file for the one song given")
     ap.add_argument("--offline", action="store_true", help="don't look anything up online; use .lrc files and tags only")
@@ -686,6 +695,8 @@ def main():
 
     fresh_look = opts["force"] or args.include_english  # asking for something new overrides what was remembered
     checked = {} if fresh_look else load_checked()
+    if args.recheck:
+        checked = {k: v for k, v in checked.items() if v.get("status") != "notfound"}
     for j in jobs:
         j.was_partial = (checked.get(str(j.path)) or {}).get("status") == "partial"
     have, todo = [], []

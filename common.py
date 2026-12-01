@@ -69,6 +69,7 @@ DEFAULTS = {
         "placement": "shared",   # "shared": every picture in output_dir; "artist_folder": <Artist>/artist.jpg where that folder exists
         "search_results": 5,
         "force": False,
+        "cover_fallback": True,   # no photo of the artist anywhere: use the cover of their song
     },
     "lyrics": {
         "folders": ["."],
@@ -102,6 +103,8 @@ DEFAULTS = {
         "auto_album": True,
         "copy_artist_art": True,
         "clean_empty_dirs": True,
+        "identify_unknown": True,   # ask Shazam about songs with no artist anywhere
+        "move_unknown": False,      # False: songs nobody can name stay where they are
     },
     "identify": {
         "folders": ["."],

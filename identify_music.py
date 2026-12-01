@@ -69,7 +69,8 @@ from mutagen.id3 import (ID3, TALB, TCON, TDRC, TIT2, TPE1, TPE2, TPOS, TRCK,
                          ID3NoHeaderError)
 from mutagen.mp4 import MP4
 
-from fix_album_art import clean_text
+from artist_guess import key, is_placeholder
+from fix_album_art import clean_text, word_list
 from fix_misidentified_tags import (SUPPORTED_EXTENSIONS as TAG_EXTS,
                                     MUSICBRAINZ_VORBIS_EXACT,
                                     MUSICBRAINZ_VORBIS_PREFIXES,
@@ -84,10 +85,13 @@ GENERIC_STEM_RE = re.compile(
     re.IGNORECASE,
 )
 HEX_OR_NUMBER_RE = re.compile(r"^[0-9a-fA-F_-]{1,16}$")
-REMIX_KEYWORDS = {
-    "remix", "re-mix", "edit", "vip", "flip", "dub", "bootleg", "live", "acoustic",
-    "instrumental", "version", "sped up", "slowed", "nightcore"
-}
+# Shazam answers a burst with HTTP 429, which shazamio can sit on for minutes
+RECOGNIZE_TIMEOUT = 30     # seconds for one song
+GIVE_UP_AFTER = 4          # failures in a row: stop asking for the rest of this run
+# Words that make a recording a different version: a match that lacks one of them is the wrong song to tag as.
+# Compared as whole words ("edit" is not in "Credits").
+VERSION_WORDS = {"remix", "bootleg", "flip", "vip", "edit", "dub", "mashup", "cover", "live", "acoustic",
+                 "instrumental", "hardstyle", "slowed", "sped", "nightcore"}
 
 # Regex patterns for detecting messy, unformatted, or noisy filenames
 LEADING_TRACK_RE = re.compile(
@@ -358,7 +362,7 @@ async def async_fetch_catalog_info(
         url = f"https://itunes.apple.com/lookup?id={apple_track_id}"
     elif artist and title:
         query = urllib.parse.quote(f"{artist} {title}")
-        url = f"https://itunes.apple.com/search?term={query}&entity=song&limit=1"
+        url = f"https://itunes.apple.com/search?term={query}&entity=song&limit=5"
 
     if not url:
         return None
@@ -376,6 +380,8 @@ async def async_fetch_catalog_info(
                         a_name = r.get("artistName")
                         if not t_name or not a_name:
                             continue
+                        if not apple_track_id and key(re.sub(r"\(.*?\)", "", t_name)) != key(re.sub(r"\(.*?\)", "", title)):
+                            continue   # a search can answer with another song: its length would prove nothing
                         millis = r.get("trackTimeMillis")
                         dur = (millis / 1000.0) if millis else None
                         year = (r.get("releaseDate") or "")[:4] or None
@@ -417,7 +423,7 @@ def fetch_catalog_info(apple_track_id: Optional[str] = None,
         url = f"https://itunes.apple.com/lookup?id={apple_track_id}"
     elif artist and title:
         query = urllib.parse.quote(f"{artist} {title}")
-        url = f"https://itunes.apple.com/search?term={query}&entity=song&limit=1"
+        url = f"https://itunes.apple.com/search?term={query}&entity=song&limit=5"
 
     if not url:
         return None
@@ -431,6 +437,8 @@ def fetch_catalog_info(apple_track_id: Optional[str] = None,
                 t_name = r.get("trackName")
                 a_name = r.get("artistName")
                 if not t_name or not a_name:
+                    continue
+                if not apple_track_id and key(re.sub(r"\(.*?\)", "", t_name)) != key(re.sub(r"\(.*?\)", "", title)):
                     continue
                 millis = r.get("trackTimeMillis")
                 dur = (millis / 1000.0) if millis else None
@@ -487,13 +495,35 @@ def format_seconds(secs: Optional[float]) -> str:
 
 
 def extract_tokens(text: Optional[str]) -> Set[str]:
+    """The words of a name in any script, accents removed ("Beyoncé" == "Beyonce", 米津玄師 stays 米津玄師)."""
     if not text:
         return set()
-    s = unicodedata.normalize("NFKD", text)
-    s = "".join(c for c in s if not unicodedata.combining(c)).lower()
-    tokens = re.findall(r"[a-z0-9]+", s)
+    s = unicodedata.normalize("NFKD", clean_text(text))
+    s = unicodedata.normalize("NFC", "".join(c for c in s if not unicodedata.combining(c))).casefold()
+    tokens = re.findall(r"[^\W_]+", s)
     stop = {"the", "a", "an", "and", "or", "in", "on", "at", "to", "for", "of", "with", "by", "official", "video", "audio"}
-    return {w for w in tokens if w not in stop and len(w) > 1}
+    return {w for w in tokens if w not in stop and (len(w) > 1 or not w.isascii())}
+
+
+def names_agree(local_text: str, cat: CatalogTrackInfo) -> bool:
+    """Whether the file's own words and the matched song have anything in common."""
+    if extract_tokens(local_text) & extract_tokens(f"{cat.artist} {cat.title}"):
+        return True
+    # scripts written without spaces: 青い、濃い and 青い濃い are the same words
+    here = key(local_text) if local_text.strip() else ""
+    return any(len(there) >= 2 and not there.isascii() and (there in here or here in there)
+               for there in (key(cat.title), key(cat.artist)) if here)
+
+
+def has_other_script(text: str) -> bool:
+    return any(c.isalpha() and not unicodedata.name(c, "").startswith(("LATIN", "FULLWIDTH LATIN")) for c in text)
+
+
+def is_placeholder_stem(stem: str) -> bool:
+    """A filename that says nothing about the song: "track01", "07", "a3f9c1e2"."""
+    low = stem.strip().lower()
+    return bool(GENERIC_STEM_RE.match(low) or low.isdigit()
+                or (HEX_OR_NUMBER_RE.match(low) and len(low) >= 6 and any(c.isdigit() for c in low)))
 
 
 def evaluate_shazam_result(
@@ -597,15 +627,13 @@ def evaluate_shazam_result(
                 filename_issue=filename_issue,
             )
 
-    # 4. Token & Name Consistency Check
-    local_stem_tokens = extract_tokens(local.stem)
-    existing_meta_tokens = extract_tokens(f"{local.artist or ''} {local.title or ''}")
-    cat_tokens = extract_tokens(f"{cat.artist} {cat.title}")
-
-    # Check for remix / edit annotations in the original filename
-    stem_low = local.stem.lower()
-    has_remix_marker = any(w in stem_low for w in REMIX_KEYWORDS)
-    cat_has_remix = any(w in cat.title.lower() for w in REMIX_KEYWORDS)
+    # 4. Name Consistency Check
+    own_artist = local.artist if local.artist and not is_placeholder(local.artist) else ""
+    local_text = " ".join(filter(None, [local.stem, own_artist, local.title]))
+    cat_words = set(word_list(f"{cat.artist} {cat.title}"))
+    missing_version = set(word_list(f"{local.stem} {local.title or ''}")) & VERSION_WORDS - cat_words
+    agree = names_agree(local_text, cat)
+    unnamed = is_generic_or_misnamed(local)
 
     # Compute confidence
     confidence = 0.95
@@ -623,29 +651,41 @@ def evaluate_shazam_result(
             confidence = 0.65
             detail = f"Duration difference of {dur_diff:.1f}s exceeds tolerance ({tolerance_seconds:.1f}s)"
     else:
-        # No remote duration to compare
-        confidence = 0.85
+        # No remote duration to compare: only the names can back the fingerprint up
+        confidence = 0.85 if agree else 0.65
         detail = "Acoustic match confirmed (catalog duration unavailable)"
 
     # Check naming context
-    if is_generic_or_misnamed(local):
-        status = "IDENTIFIED"
-        if confidence >= 0.85:
-            confidence = 1.0
-            detail = f"Identified unnamed file ({format_seconds(local.duration)} == {format_seconds(cat.duration)})"
-    elif has_remix_marker and not cat_has_remix:
+    if missing_version:
         status = "POTENTIAL_REMIX"
         confidence = min(confidence, 0.70)
         detail = f"Matched original studio track, but filename indicates a remix/edit ('{local.stem}')"
-    elif not (local_stem_tokens & cat_tokens) and not (existing_meta_tokens & cat_tokens):
+    elif not agree and not is_placeholder_stem(local.stem) and has_other_script(local_text) != has_other_script(
+            f"{cat.artist} {cat.title}"):
+        status = "REVIEW"
+        confidence = min(confidence, 0.70)
+        detail = "The file and the match are written in different scripts, so the names can't be compared"
+    elif not agree and not is_placeholder_stem(local.stem) and unnamed:
+        status = "REVIEW"
+        confidence = min(confidence, 0.70)
+        detail = f"The file is called '{local.stem}', which has nothing in common with this song"
+    elif unnamed:
+        status = "IDENTIFIED"
+        if confidence >= 0.85 and dur_diff is not None:
+            confidence = 1.0
+            detail = f"Identified unnamed file ({format_seconds(local.duration)} == {format_seconds(cat.duration)})"
+    elif not agree:
         status = "MISLABELED"
         detail = f"Mislabeled track: file '{local.stem}' matches different song '{cat.artist} - {cat.title}'"
+        if dur_diff is None or dur_diff > tolerance_seconds:   # replacing good-looking tags needs the length too
+            confidence = min(confidence, 0.70)
     elif filename_issue:
-        if confidence >= 0.85:
+        if confidence >= 0.85 and dur_diff is not None:
             confidence = 1.0
         detail = f"Fixes: {filename_issue}"
 
-    proposed_filename = sanitize_name(f"{cat.artist} - {cat.title}{local.path.suffix}")
+    # the extension is added afterwards, so a very long name is cut and the extension isn't
+    proposed_filename = sanitize_name(f"{cat.artist} - {cat.title}") + local.path.suffix
 
     return MatchEvaluation(
         local=local,
@@ -665,6 +705,74 @@ def evaluate_shazam_result(
 # ==============================================================================
 # TAGGING, RENAMING & ROLLBACK (UNDO)
 # ==============================================================================
+# our field -> the tag's name in each tag system
+TAG_NAMES = {
+    "vorbis": {"title": "title", "artist": "artist", "album": "album", "albumartist": "albumartist",
+               "year": "date", "genre": "genre", "tracknumber": "tracknumber"},
+    "id3": {"title": "TIT2", "artist": "TPE1", "album": "TALB", "albumartist": "TPE2",
+            "year": "TDRC", "genre": "TCON", "tracknumber": "TRCK"},
+    "mp4": {"title": "\xa9nam", "artist": "\xa9ART", "album": "\xa9alb", "albumartist": "aART",
+            "year": "\xa9day", "genre": "\xa9gen", "tracknumber": "trkn"},
+}
+ID3_FRAMES = {"TIT2": TIT2, "TPE1": TPE1, "TALB": TALB, "TPE2": TPE2, "TDRC": TDRC, "TCON": TCON, "TRCK": TRCK}
+
+
+def _tag_value(tags: Any, name: str) -> Optional[str]:
+    if name not in tags:
+        return None
+    value = tags[name]
+    if isinstance(value, list):
+        value = value[0] if value else None
+    if isinstance(value, tuple):
+        value = value[0]
+    return None if value is None else str(value)
+
+
+def _set_tag(tags: Any, kind: str, name: str, value: Optional[str]) -> None:
+    """Write one tag; an empty value removes it."""
+    number = str(value or "").split("/")[0]
+    if not value or (name == "trkn" and not number.isdigit()):
+        if name in tags:
+            del tags[name]
+    elif kind == "id3":
+        tags.setall(name, [ID3_FRAMES[name](encoding=3, text=[str(value)])])
+    elif name == "trkn":
+        tags[name] = [(int(number), 0)]
+    else:
+        tags[name] = [str(value)]
+
+
+def new_tag_values(item: "MatchEvaluation", album_artist: Optional[str]) -> Dict[str, str]:
+    """
+    What to write for this match. Title and artist always. The album (with its track number, year and genre) only
+    where the song has none or was mislabeled: your album is not swapped for a compilation Shazam happens to know,
+    and "Song - Single" is not an album. The Album Artist follows the artist, as players group songs by it.
+    """
+    local, cat = item.local, item.catalog
+    wrong = item.status == "MISLABELED"
+    values = {"title": item.proposed_title, "artist": item.proposed_artist}
+
+    album = item.proposed_album or ""
+    if album.lower().endswith((" - single", " (single)")):
+        album = ""
+    has_album = bool(local.album) and not is_placeholder(local.album) and local.album.strip().lower() != "singles"
+    if album and (wrong or not has_album):
+        values["album"] = album
+        if cat.track_number:
+            values["tracknumber"] = cat.track_number
+    if cat.year and (wrong or not local.year):
+        values["year"] = cat.year
+    if cat.genre and (wrong or not local.genre):
+        values["genre"] = cat.genre
+
+    if album_artist and album_artist.strip().lower() != "various artists":
+        stale = (is_placeholder(album_artist) or key(album_artist) == key(local.artist or "")
+                 or key(album_artist) not in key(item.proposed_artist))
+        if stale:
+            values["albumartist"] = item.proposed_artist
+    return values
+
+
 def apply_tags_and_rename(
     eval_item: MatchEvaluation,
     update_tags: bool = True,
@@ -673,21 +781,22 @@ def apply_tags_and_rename(
 ) -> Tuple[bool, Dict[str, Any], List[str]]:
     """Applies proposed tags and renames the file along with companion sidecars."""
     actions: List[str] = []
+    local = eval_item.local
     undo_record: Dict[str, Any] = {
-        "original_path": str(eval_item.local.path),
-        "new_path": str(eval_item.local.path),
+        "original_path": str(local.path),
+        "new_path": str(local.path),
         "sidecar_moves": [],
         "original_tags": {
-            "title": eval_item.local.title,
-            "artist": eval_item.local.artist,
-            "album": eval_item.local.album,
-            "year": eval_item.local.year,
-            "genre": eval_item.local.genre,
-            "tracknumber": eval_item.local.tracknumber,
+            "title": local.title,
+            "artist": local.artist,
+            "album": local.album,
+            "year": local.year,
+            "genre": local.genre,
+            "tracknumber": local.tracknumber,
         },
     }
 
-    p = eval_item.local.path
+    p = local.path
     if not p.is_file():
         return False, undo_record, ["File not found on disk"]
 
@@ -697,58 +806,24 @@ def apply_tags_and_rename(
             audio = MutagenFile(p)
             if audio is not None:
                 kind = tag_kind(audio)
+                if kind not in TAG_NAMES:
+                    return False, undo_record, ["Tags of this kind of file can't be written"]
                 if audio.tags is None:
                     audio.add_tags()
                 tags = audio.tags
-
-                if kind == "vorbis":
-                    tags["title"] = [eval_item.proposed_title]
-                    tags["artist"] = [eval_item.proposed_artist]
-                    if eval_item.proposed_album:
-                        tags["album"] = [eval_item.proposed_album]
-                    if eval_item.catalog.year:
-                        tags["date"] = [eval_item.catalog.year]
-                    if eval_item.catalog.genre:
-                        tags["genre"] = [eval_item.catalog.genre]
-                    if eval_item.catalog.track_number:
-                        tags["tracknumber"] = [eval_item.catalog.track_number]
-                    if clear_picard:
-                        for k in list(tags.keys()):
-                            if is_picard_key(kind, k):
-                                del tags[k]
-
-                elif kind == "id3":
-                    tags.setall("TIT2", [TIT2(encoding=3, text=[eval_item.proposed_title])])
-                    tags.setall("TPE1", [TPE1(encoding=3, text=[eval_item.proposed_artist])])
-                    if eval_item.proposed_album:
-                        tags.setall("TALB", [TALB(encoding=3, text=[eval_item.proposed_album])])
-                    if eval_item.catalog.year:
-                        tags.setall("TDRC", [TDRC(encoding=3, text=[eval_item.catalog.year])])
-                    if eval_item.catalog.genre:
-                        tags.setall("TCON", [TCON(encoding=3, text=[eval_item.catalog.genre])])
-                    if eval_item.catalog.track_number:
-                        tags.setall("TRCK", [TRCK(encoding=3, text=[eval_item.catalog.track_number])])
-                    if clear_picard:
-                        for k, frame in list(tags.items()):
-                            if is_picard_key(kind, k, frame):
+                names = TAG_NAMES[kind]
+                undo_record["original_tags"]["artist"] = _tag_value(tags, names["artist"])
+                album_artist = _tag_value(tags, names["albumartist"])
+                undo_record["original_tags"]["albumartist"] = album_artist
+                for field_name, value in new_tag_values(eval_item, album_artist).items():
+                    _set_tag(tags, kind, names[field_name], value)
+                if clear_picard:
+                    for k, frame in list(tags.items()) if kind == "id3" else [(k, None) for k in list(tags.keys())]:
+                        if is_picard_key(kind, k, frame):
+                            if kind == "id3":
                                 tags.delall(k)
-
-                elif kind == "mp4":
-                    tags["\xa9nam"] = [eval_item.proposed_title]
-                    tags["\xa9ART"] = [eval_item.proposed_artist]
-                    if eval_item.proposed_album:
-                        tags["\xa9alb"] = [eval_item.proposed_album]
-                    if eval_item.catalog.year:
-                        tags["\xa9day"] = [eval_item.catalog.year]
-                    if eval_item.catalog.genre:
-                        tags["\xa9gen"] = [eval_item.catalog.genre]
-                    if eval_item.catalog.track_number and eval_item.catalog.track_number.isdigit():
-                        tags["trkn"] = [(int(eval_item.catalog.track_number), 0)]
-                    if clear_picard:
-                        for k in list(tags.keys()):
-                            if is_picard_key(kind, k):
+                            else:
                                 del tags[k]
-
                 audio.save()
                 actions.append(f"Updated tags: '{eval_item.proposed_artist} - {eval_item.proposed_title}'")
         except Exception as e:
@@ -760,8 +835,8 @@ def apply_tags_and_rename(
         target_path = target_dir / eval_item.proposed_filename
 
         if target_path != p:
-            # Prevent overwriting an existing file
-            if target_path.exists():
+            # Prevent overwriting an existing file (a change of capitals alone is the same file, not another one)
+            if target_path.exists() and not target_path.samefile(p):
                 stem_base = target_path.stem
                 counter = 1
                 while target_path.exists():
@@ -773,10 +848,12 @@ def apply_tags_and_rename(
                 old_stem = p.stem
                 new_stem = target_path.stem
                 sidecars = []
-                for sc in target_dir.glob(f"{old_stem}.*"):
-                    if sc.is_file() and sc != p and sc.suffix.lower() in SIDECAR_EXTS:
-                        new_sc = target_dir / f"{new_stem}{sc.suffix}"
-                        sidecars.append((sc, new_sc))
+                # not glob(): "[...]" in a name is a pattern to it, and those lyrics would be left behind
+                for sc in sorted(target_dir.iterdir()):
+                    rest = sc.name[len(old_stem):]
+                    if sc != p and sc.name.startswith(old_stem) and rest.lower() in SIDECAR_EXTS | {".lrc.bak"} \
+                            and sc.is_file():
+                        sidecars.append((sc, target_dir / f"{new_stem}{rest}"))
 
                 # Move audio file
                 p.rename(target_path)
@@ -785,7 +862,7 @@ def apply_tags_and_rename(
 
                 # Move companion sidecars
                 for sc, new_sc in sidecars:
-                    if not new_sc.exists():
+                    if not new_sc.exists() or new_sc.samefile(sc):
                         sc.rename(new_sc)
                         undo_record["sidecar_moves"].append([str(sc), str(new_sc)])
                         actions.append(f"Renamed sidecar: {sc.name} -> {new_sc.name}")
@@ -798,7 +875,7 @@ def apply_tags_and_rename(
 
 def undo_last_identify_run() -> int:
     """Restores files and tags from the most recent identify undo log."""
-    undo_files = sorted(LOG_DIR.glob("identify_undo_*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+    undo_files = sorted(LOG_DIR.glob("identify_undo_*.json"), key=lambda p: (p.stat().st_mtime, p.name), reverse=True)
     if not undo_files:
         print("No identify undo file found in logs/.")
         return 0
@@ -847,34 +924,21 @@ def undo_last_identify_run() -> int:
                 audio = MutagenFile(target_audio)
                 if audio is not None and audio.tags is not None:
                     kind = tag_kind(audio)
-                    tags = audio.tags
-                    if kind == "vorbis":
-                        if orig_tags.get("title"):
-                            tags["title"] = [orig_tags["title"]]
-                        if orig_tags.get("artist"):
-                            tags["artist"] = [orig_tags["artist"]]
-                        if orig_tags.get("album"):
-                            tags["album"] = [orig_tags["album"]]
-                    elif kind == "id3":
-                        if orig_tags.get("title"):
-                            tags.setall("TIT2", [TIT2(encoding=3, text=[orig_tags["title"]])])
-                        if orig_tags.get("artist"):
-                            tags.setall("TPE1", [TPE1(encoding=3, text=[orig_tags["artist"]])])
-                        if orig_tags.get("album"):
-                            tags.setall("TALB", [TALB(encoding=3, text=[orig_tags["album"]])])
-                    elif kind == "mp4":
-                        if orig_tags.get("title"):
-                            tags["\xa9nam"] = [orig_tags["title"]]
-                        if orig_tags.get("artist"):
-                            tags["\xa9ART"] = [orig_tags["artist"]]
-                        if orig_tags.get("album"):
-                            tags["\xa9alb"] = [orig_tags["album"]]
+                    # a tag the file didn't have before (None in the record) is removed again, not left behind
+                    for field_name, name in TAG_NAMES.get(kind, {}).items():
+                        if field_name in orig_tags:
+                            _set_tag(audio.tags, kind, name, orig_tags[field_name])
                     audio.save()
             except Exception:
                 pass
 
         restored += 1
 
+    if not errors:   # done: the next --undo goes one run further back instead of repeating this one
+        try:
+            latest.rename(latest.with_suffix(".undone"))
+        except OSError:
+            pass
     print(green(f"✓ Restored {restored} file(s).") + (yellow(f" ({errors} failed)") if errors else ""))
     return 0 if errors == 0 else 1
 
@@ -929,9 +993,11 @@ async def scan_and_identify(
 
     evaluations: List[MatchEvaluation] = []
     sem = asyncio.Semaphore(max(1, min(workers, 32)))
+    failures = 0   # in a row
 
     async with Shazam() as shazam, aiohttp.ClientSession() as itunes_session:
         async def worker(item: Tuple[Path, LocalTrackInfo, Optional[str]]) -> MatchEvaluation:
+            nonlocal failures
             p, info, issue = item
             if STOP.is_set():
                 return MatchEvaluation(local=info, catalog=None, status="ABORTED", confidence=0.0,
@@ -949,10 +1015,18 @@ async def scan_and_identify(
                 )
 
             async with sem:
-                try:
-                    shazam_res = await shazam.recognize(p)
-                except Exception as e:
-                    shazam_res = {"error": str(e)}
+                if failures >= GIVE_UP_AFTER or STOP.is_set():
+                    shazam_res = {"error": "Shazam stopped answering"}
+                else:
+                    try:
+                        shazam_res = await asyncio.wait_for(shazam.recognize(p), RECOGNIZE_TIMEOUT)
+                        failures = 0
+                    except Exception as e:
+                        failures += 1
+                        shazam_res = {"error": str(e) or type(e).__name__}
+            if shazam_res.get("error"):   # not asked is not the same as "no match"
+                return MatchEvaluation(local=info, catalog=None, status="ERROR", confidence=0.0, duration_diff=None,
+                                       detail="Shazam couldn't be asked (rate limited or offline)", filename_issue=issue)
 
             matches = shazam_res.get("matches", [])
             track = shazam_res.get("track", {})
@@ -970,7 +1044,7 @@ async def scan_and_identify(
                     itunes_session, apple_track_id, s_artist, s_title, cache=cache
                 )
 
-            if use_cache and not shazam_res.get("error"):
+            if use_cache:
                 try:
                     st = p.stat()
                     tracks_cache[cache_key] = {
@@ -1112,12 +1186,16 @@ def main() -> int:
     rejected_mixes: List[MatchEvaluation] = []
     no_matches: List[MatchEvaluation] = []
 
-    for ev in evaluations:
+    unasked = [ev for ev in evaluations if ev.status == "ERROR"]
+    if unasked:
+        print(yellow(f"\n  ! Shazam couldn't be asked about {plural(len(unasked), 'song')} (rate limited or offline). "
+                     "Run the same command again later."))
+    for ev in (ev for ev in evaluations if ev.status != "ERROR"):
         if ev.status in ("CONFIRMED", "IDENTIFIED", "MISLABELED") and ev.confidence >= min_confidence:
             high_confidence.append(ev)
         elif ev.status in ("REJECT_MIX", "REJECT_SNIPPET", "REJECT_SKEW"):
             rejected_mixes.append(ev)
-        elif ev.status in ("POTENTIAL_REMIX",) or (ev.catalog and ev.confidence < min_confidence):
+        elif ev.status in ("POTENTIAL_REMIX", "REVIEW") or (ev.catalog and ev.confidence < min_confidence):
             unsure_matches.append(ev)
         else:
             no_matches.append(ev)

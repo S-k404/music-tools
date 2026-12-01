@@ -33,9 +33,11 @@ USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36
 class NetError(Exception):
     """A web request failed. `fatal` means retrying (or trying again this run) is pointless."""
 
-    def __init__(self, message: str, fatal: bool = False):
+    def __init__(self, message: str, fatal: bool = False, busy: bool = False, retry_after: float = 0.0):
         super().__init__(message)
         self.fatal = fatal
+        self.busy = busy                  # rate limited or overloaded: worth asking again after a pause
+        self.retry_after = retry_after    # how long the service asked us to wait, 0 if it didn't say
 
 
 class TranslateError(NetError):
@@ -56,12 +58,13 @@ class Stopped(Exception):
 
 
 def request_json(url: str, what: str, data=None, headers=None, timeout: float = 20, retries: int = 2,
-                 keyed: bool = False):
+                 keyed: bool = False, retry_busy: bool = True):
     """
     GET (or POST when `data` is given) and return the parsed JSON, or None on a
     404. Rate limits and server errors are retried with a pause; anything else
     raises NetError with a message that says what went wrong in plain words.
     `keyed` marks services that need an API key: a refusal then means the key is wrong.
+    `retry_busy=False` raises on the first "busy" answer, for callers that do their own waiting.
     """
     body = json.dumps(data).encode() if isinstance(data, (dict, list)) else data
     hdrs = {"User-Agent": USER_AGENT, **({"Content-Type": "application/json"} if isinstance(data, (dict, list)) else {}),
@@ -87,7 +90,10 @@ def request_json(url: str, what: str, data=None, headers=None, timeout: float = 
                 raise NetError(f"{what} answered HTTP {e.code}") from None
             problem = f"{what} is busy (HTTP {e.code})"
             wait = e.headers.get("Retry-After", "") if e.headers else ""
-            pause = min(float(wait), 20) if wait.replace(".", "", 1).isdigit() else 1.5 * (attempt + 1) ** 2
+            asked = float(wait) if wait.replace(".", "", 1).isdigit() else 0.0
+            if not retry_busy:
+                raise NetError(problem, busy=True, retry_after=asked) from None
+            pause = min(asked, 20) if asked else 1.5 * (attempt + 1) ** 2
         except (urllib.error.URLError, TimeoutError, OSError) as e:
             problem = f"can't reach {what} ({getattr(e, 'reason', e)}); are you online?"
             pause = 1.5 * (attempt + 1)

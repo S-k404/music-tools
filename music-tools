@@ -122,6 +122,7 @@ LYRICS  (find_lyrics.py)  — original + romanization + English, saved next to e
   {PROG} lyrics --formats lrc,html   only write these (lrc, txt, html; default: lrc, html)
   {PROG} lyrics "song.flac" --force  redo a song that already has lyrics
   {PROG} lyrics --report missing.txt save the not-found/failed list (path + reason) as a text file
+  {PROG} lyrics --recheck            look again for songs not found before
   {PROG} set lyrics.layers original,english        keep this pair by default
   {PROG} set lyrics.translators "google,mymemory"   which translation services to try, in order
 
@@ -135,6 +136,7 @@ TAGS  (fix_misidentified_tags.py)  — preview only unless you add --apply
   {PROG} tags --title-mode auto|stem|parsed
   {PROG} tags --album-mode folder|clear|title|keep
   {PROG} tags --no-artist | --keep-picard-tags | --keep-tracks
+  {PROG} tags --only-severe --missing-artists      also find the artist of songs with no Artist tag
   {PROG} tags PATH --set-artist NAME set the Artist tag by hand (then `{PROG} organize` moves the file)
 
 DUPLICATES  (find_duplicates.py)  — only reports unless you add --delete or --delete-strays and --apply
@@ -159,6 +161,8 @@ ORGANIZER  (organize_music.py)  — sort songs into Artist/Album/ folders for Je
   {PROG} organize PATH [PATH..]       organize specific files/folders
   {PROG} organize --dry-run           preview what would be moved without moving anything
   {PROG} organize --no-artist-art     don't copy artist photo to folder.jpg and artist.jpg
+  {PROG} organize --no-identify       don't ask Shazam about songs with no artist
+  {PROG} organize --move-unknown      file songs nobody can name under "Unknown Artist" (default: leave them)
   {PROG} organize --no-clean          don't remove empty source directories
 
 IDENTIFY  (identify_music.py)  — recognize unknown / misnamed songs via Shazam acoustic fingerprint

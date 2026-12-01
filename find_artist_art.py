@@ -12,9 +12,11 @@ Your songs are never changed.
 An artist is used automatically only when Deezer has an artist with exactly
 the same name (the most popular one if several do). Deezer doesn't have
 everyone, so an artist it doesn't know (or has no picture for) is looked up
-on YouTube too, using their channel picture. Otherwise, once all lookups are
-done, you're shown the closest artists and can pick one, paste a link, or
-skip. Run it again any time: artists that already have a picture are
+on YouTube too, using their channel picture ("Name Official" counts as Name).
+Many small artists have no photo anywhere: the cover art of one of their
+songs is used instead, their own songs before ones they only feature on
+(--no-cover-fallback turns that off). With --ask you're shown the closest artists when there is no
+exact match. Run it again any time: artists that already have a picture are
 skipped, so a second run only retries the ones that failed.
 
 Usage:
@@ -29,6 +31,7 @@ Usage:
 """
 
 import argparse
+import base64
 import html
 import io
 import json
@@ -55,12 +58,13 @@ from common import (STOP, atomic_write, bold, clean_path, cyan, dim, fetch_url, 
 require("mutagen", "PIL")
 
 from mutagen import File as MutagenFile
+from mutagen.flac import Picture
 from mutagen.id3 import ID3
 from mutagen.mp4 import MP4Tags
 from PIL import Image
 
+from artist_guess import from_filename, is_placeholder, reversed_artists
 from fix_album_art import AUDIO_EXTS, IMAGE_EXTS, UNSUPPORTED_EXTS, clean_text, match_score, word_list
-from fix_misidentified_tags import parse_filename
 
 PROG = os.environ.get("MUSIC_TOOLS_NAME") or "mt"  # how the command is typed in the hints
 API = "https://api.deezer.com"
@@ -96,6 +100,9 @@ YOUTUBE_RETRIES = 1
 YOUTUBE_GIVE_UP_AFTER = 5
 YOUTUBE_AVATAR_SIZE_RE = re.compile(r"=s\d+-")
 TOPIC_CHANNEL_RE = re.compile(r"\s*-\s*Topic$")  # YouTube's auto-generated "artist's music" channel
+# "momosu momosu official YouTube channel", "Whoever Official", "WhoeverVEVO": the artist's own channel
+OFFICIAL_RE = re.compile(r"\b(?:the\s+)?official(?:\s+(?:you\s*tube|yt|artist|music))?(?:\s+channel)?\b|vevo$", re.IGNORECASE)
+MIN_COVER_PIXELS = 200
 
 
 @dataclass
@@ -108,6 +115,7 @@ class Pick:
     picture_url: str = ""
     image: bytes = b""
     saved: str = ""          # "", "saved", "exists" or "error: ..."
+    from_cover: bool = False  # not a photo: the cover of one of their songs
 
 
 @dataclass
@@ -118,6 +126,7 @@ class Job:
     candidates: list = field(default_factory=list)   # Deezer results to choose from
     status: str = "pending"  # pending | found | ready | unsure | failed | done
     reason: str = ""
+    paths: list = field(default_factory=list)  # their songs: the ones they lead first, then the fewest artists
 
 
 # ---------------------------------------------------------------- names
@@ -216,30 +225,40 @@ def tag_artists(path: Path) -> list:
         return []
 
 
-def artists_of(path: Path) -> list:
-    """Artist names for one song: from its tag, else from an 'Artist - Title' filename."""
-    names = [n for value in tag_artists(path) for n in split_artists(value)]
-    if not names:
-        parsed = parse_filename(clean_text(path.stem))
-        if parsed["pattern"] in ("artist_dash_title", "artist_paren_details") and parsed["artist"]:
-            names = split_artists(parsed["artist"])
-    return names
+def tagged_artists(path: Path) -> list:
+    """The artists the song's tag names ([] for no tag, or one that only says "Unknown Artist")."""
+    return [n for value in tag_artists(path) for n in split_artists(value) if not is_placeholder(n)]
+
+
+def filename_artists(path: Path, known=(), backwards=()) -> list:
+    return split_artists(from_filename(path.stem, known, backwards)[0])
+
+
+def artists_of(path: Path, known=(), backwards=()) -> list:
+    """Artist names for one song: from its tag, else from a filename that clearly names one."""
+    return tagged_artists(path) or filename_artists(path, known, backwards)
 
 
 def collect(files: list, workers: int, quiet: bool) -> list:
     """One Job per artist, most songs first."""
     with ThreadPoolExecutor(workers) as pool:
-        per_song = list(progress(pool.map(artists_of, files), len(files), "Reading artists", quiet, unit="song"))
-    spellings, songs = {}, Counter()
-    for names in per_song:
+        per_song = list(progress(pool.map(tagged_artists, files), len(files), "Reading artists", quiet, unit="song"))
+    # untagged songs are read from their names, knowing which artists the tagged ones mention
+    known = {name_key(n).replace(" ", "") for names in per_song for n in names}
+    backwards = reversed_artists((p.stem, names[0] if names else "") for p, names in zip(files, per_song))
+    per_song = [names or filename_artists(p, known, backwards) for p, names in zip(files, per_song)]
+    spellings, songs, theirs = {}, Counter(), defaultdict(list)
+    for path, names in zip(files, per_song):
         counted = set()
-        for n in names:
+        for position, n in enumerate(names):
             key = name_key(n)
             spellings.setdefault(key, Counter())[n] += 1
             if key not in counted:
                 counted.add(key)
                 songs[key] += 1
-    return [Job(spellings[k].most_common(1)[0][0], n) for k, n in songs.most_common()]
+                theirs[key].append((position > 0, len(names), str(path), path))
+    return [Job(spellings[k].most_common(1)[0][0], n, paths=[entry[-1] for entry in sorted(theirs[k])])
+            for k, n in songs.most_common()]
 
 
 # ---------------------------------------------------------------- Deezer
@@ -342,10 +361,20 @@ def make_pick(name: str, artist: dict) -> Pick:
                 artist.get("link", ""), picture_of(artist))
 
 
+def loose_key(name: str) -> str:
+    """name_key without spaces or "Official": 'Momosumomosu' and 'momosu momosu official channel' are one."""
+    return name_key(OFFICIAL_RE.sub(" ", TOPIC_RE.sub("", name))).replace(" ", "")
+
+
 def exact_match(found: list, name: str):
     """(artist or None, reason). The most popular artist whose name is exactly `name`."""
-    keys = {name_key(n) for n in [name] + alias_names(name)}
+    names = [name] + alias_names(name)
+    keys = {name_key(n) for n in names}
     same = [a for a in found if name_key(a.get("name", "")) in keys]
+    if not any(picture_of(a) for a in same):
+        # only then: the same letters, spaced differently or marked as the official channel
+        loose = {loose_key(n) for n in names} - {""}
+        same += [a for a in found if a not in same and loose_key(a.get("name", "")) in loose]
     with_picture = [a for a in same if picture_of(a)]
     if with_picture:
         return max(with_picture, key=lambda a: a.get("nb_fan") or 0), ""
@@ -569,6 +598,64 @@ def apply_manual(jobs: list, manual: dict, workers: int) -> None:
         list(pool.map(one, jobs))
 
 
+# ---------------------------------------------------------------- a stand-in from the song itself
+
+def cover_of(path: Path) -> bytes:
+    """The cover art inside the song, or in an image file next to it. b"" when there is none."""
+    try:
+        audio = MutagenFile(path)
+        tags = getattr(audio, "tags", None)
+        if getattr(audio, "pictures", None):                      # FLAC
+            return audio.pictures[0].data
+        if isinstance(tags, ID3) and tags.getall("APIC"):
+            return tags.getall("APIC")[0].data
+        if isinstance(tags, MP4Tags) and tags.get("covr"):
+            return bytes(tags["covr"][0])
+        if tags and not isinstance(tags, (ID3, MP4Tags)) and tags.get("metadata_block_picture"):   # Ogg, Opus
+            return Picture(base64.b64decode(tags["metadata_block_picture"][0])).data
+    except Exception:
+        pass
+    for ext in IMAGE_EXTS:
+        image = path.with_name(path.stem + ext)
+        try:
+            if image.is_file() and image.stat().st_size <= MAX_IMAGE_BYTES:
+                return image.read_bytes()
+        except OSError:
+            pass
+    return b""
+
+
+def square_jpeg(data: bytes) -> bytes:
+    """The middle square of a cover as JPEG, or b"" when it isn't a picture or is too small to be worth it."""
+    try:
+        img = Image.open(io.BytesIO(data))
+        img.load()
+        side = min(img.size)
+        if side < MIN_COVER_PIXELS:
+            return b""
+        left, top = (img.width - side) // 2, (img.height - side) // 2
+        buf = io.BytesIO()
+        img.crop((left, top, left + side, top + side)).convert("RGB").save(buf, "JPEG", quality=92)
+        return buf.getvalue()
+    except Exception:
+        return b""
+
+
+def cover_stand_in(job: Job):
+    """A Pick made from the cover of one of this artist's own songs, or None."""
+    for path in job.paths[:5]:
+        image = square_jpeg(cover_of(path))
+        if image:
+            return Pick(job.name, image=image, from_cover=True)
+    return None
+
+
+def no_photo_exists(job: Job) -> bool:
+    """Whether the lookups finished and found nobody to use (not: offline, rate-limited, or skipped by you)."""
+    return (job.status == "failed" and "rate-limit" not in job.reason
+            and job.reason.startswith(("Deezer knows this artist", "no artist with that name", "no exact match")))
+
+
 # ---------------------------------------------------------------- finding pictures
 
 def search_job(job: Job, opts: dict) -> Job:
@@ -635,7 +722,7 @@ def _search_job(job: Job, opts: dict) -> Job:
     if job.candidates:
         job.status = "unsure"
     elif reason:
-        job.status, job.reason = "failed", reason
+        job.status, job.reason = "failed", reason + (" (YouTube is rate-limiting us)" if YOUTUBE_GAVE_UP.given_up() else "")
     else:
         job.status, job.reason = "failed", ("no artist with that name on Deezer (YouTube is rate-limiting us)"
                                             if YOUTUBE_GAVE_UP.given_up() else
@@ -787,6 +874,8 @@ def report(todo: list, have: list, out_dir: Path, dry_run: bool, homes: dict = N
             mark = red("✗") if bad else dim("•") if p.saved == "exists" else green("✓")
             if bad:
                 detail = red(p.saved)
+            elif p.from_cover:
+                detail = yellow("no photo anywhere: a song's cover")
             elif not p.deezer_name:
                 detail = dim("your image")
             else:
@@ -804,6 +893,11 @@ def report(todo: list, have: list, out_dir: Path, dry_run: bool, homes: dict = N
             print(dim(f"      ↳ {PROG} artists --artist {shell_quote(j.name)} --image LINK_OR_FILE"))
         print(dim("\n  Find the artist on deezer.com, then run a ↳ line with their artist link,"
                   "\n  or with any image link or image file."))
+
+    covers = sum(p.from_cover and p.saved != "exists" for _, p in picks)
+    if covers:
+        print(dim(f"\n  {covers} of these {'is a song cover' if covers == 1 else 'are song covers'}, not a photo. To replace one:"
+                  f"\n    {PROG} artists --artist NAME --image LINK_OR_FILE"))
 
     saved = sum(p.saved == "saved" for _, p in picks)
     print("\n  " + dim("─" * 46))
@@ -830,6 +924,8 @@ def main():
     ap.add_argument("--force", action="store_true", default=None, help="replace pictures that already exist")
     ap.add_argument("--auto", action="store_true", help="never ask (the default); artists without an exact match are listed as not found")
     ap.add_argument("--ask", action="store_true", help="let me pick from the closest artists when there is no exact match (they are often the wrong artist)")
+    ap.add_argument("--no-cover-fallback", action="store_true",
+                    help="don't use a song's cover as the picture of an artist who has no photo anywhere")
     ap.add_argument("--workers", type=int, choices=range(1, 65), metavar="1-64", help="parallel lookups")
     ap.add_argument("--placement", choices=("shared", "artist_folder"),
                     help="shared: all pictures in one folder; artist_folder: artist.jpg inside each artist's own folder")
@@ -934,6 +1030,11 @@ def main():
         for j in unsure:
             if j.status == "unsure":
                 j.status, j.reason = "failed", "skipped"
+
+    if opts["cover_fallback"] and not args.no_cover_fallback and not manual and not STOP.is_set():
+        for j in todo:
+            if no_photo_exists(j) and (pick := cover_stand_in(j)):
+                j.picks, j.status, j.reason = [pick], "ready", ""
 
     # 5. save
     ready = [j for j in todo if j.status == "ready"]

@@ -76,7 +76,7 @@ def tidy_work(cfg: dict) -> List[str]:
 CHANGES = {
     "layout": ("merges duplicate album folders and deletes junk files",
                "Really tidy the folders? An undo file is saved (deleted junk can't come back)."),
-    "tags": ("rewrites the tags inside songs whose tags look wrong",
+    "tags": ("rewrites the tags inside songs whose tags look wrong, and fills in missing artists",
              "Really rewrite those tags? This changes the files themselves and can't be undone."),
     "duplicates": ("removes the loose copies of songs that are also in an album folder",
                    "Really remove the loose copies? They go to the Trash." if sys.platform == "darwin"
@@ -84,7 +84,7 @@ CHANGES = {
     "dedupe": ("removes all but the best-quality copy of each song you have more than once",
                "Really remove the lower-quality copies? They go to the Trash." if sys.platform == "darwin"
                else "Really delete the lower-quality copies? They can't be brought back."),
-    "organize": ("moves and renames songs into Artist/Album folders",
+    "organize": ("moves and renames songs into Artist/Album folders, and fills in missing artist tags",
                  "Really move the songs into Artist/Album folders? This can't be undone automatically."),
 }
 
@@ -170,6 +170,7 @@ def main(argv: list = None) -> int:
         if not args.dry_run:
             tag_args.append("--apply")
         tag_args.append("--only-severe")
+        tag_args.append("--missing-artists")   # before art and lyrics, which are looked up by artist
         tag_args.extend(extra_paths)
         steps.append(("tags", "Fix misidentified tags from filenames", tag_args))
 

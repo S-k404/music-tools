@@ -14,6 +14,10 @@ Organize audio files into clean, media-server-friendly folder structures:
 Features:
   - Reads Artist, Album, Title, and Track from audio tags (MP3, FLAC, M4A, OGG, OPUS, WAV).
   - Falls back to filename parsing (Artist - Title) if tags are missing.
+  - A song with no artist tag is also checked against its folder and Shazam; the artist found is written
+    into its tags. A song nobody can name is left where it is, never filed as "Unknown Artist".
+  - Re-checks songs already filed under "Unknown Artist" and moves them to their artist, or back where
+    they came from.
   - Moves all sidecar files (.lrc, .lrc.bak, .html, .txt, sidecar images) together with the audio file.
   - Copies artist pictures to folder.jpg in the artist's folder for Jellyfin / Plex support.
   - Safely handles name collisions and avoids overwriting existing files.
@@ -24,6 +28,8 @@ Usage:
   python3 organize_music.py                # uses organize.folders from config.toml
   python3 organize_music.py --dry-run      # preview only, moves nothing
   python3 organize_music.py "YouTube"      # organize specific folder
+  python3 organize_music.py --no-identify  # don't ask Shazam about songs with no artist
+  python3 organize_music.py --move-unknown # file unnamed songs under "Unknown Artist" after all
 """
 
 import argparse
@@ -50,6 +56,8 @@ require("mutagen")
 import mutagen
 from mutagen import File as MutagenFile
 
+import recover_artists
+from artist_guess import PLACEHOLDER_NAMES, from_filename, is_placeholder
 from fix_album_art import AUDIO_EXTS, UNSUPPORTED_EXTS, clean_text
 from fix_misidentified_tags import parse_filename
 from library_layout import album_key   # the same idea of "this is the same album" that `mt tidy` uses
@@ -57,9 +65,6 @@ from library_layout import album_key   # the same idea of "this is the same albu
 # Characters not allowed in folder or file names on macOS, Linux, and Windows
 ILLEGAL_CHARS_RE = re.compile(r'[\x00-\x1f\x7f/\\:\*\?"<>\|]')
 WHITESPACE_RE = re.compile(r'\s+')
-# Tags that say "nothing here" in words: treated as missing, never used as folder names
-PLACEHOLDER_NAMES = {"unknown", "unknown album", "unknown artist", "null", "none", "n/a", "na", "nan", "<unknown>",
-                     "untitled"}
 SIDECAR_EXTS = {".lrc", ".bak", ".html", ".txt", ".jpg", ".jpeg", ".png", ".webp", ".nfo"}
 # Linux and macOS allow 255 bytes in one name, and the file name itself needs room too, so a folder name that a
 # messy tag made huge is cut here instead of failing with "File name too long"
@@ -254,10 +259,6 @@ def sanitize_name(name: str, fallback: str = "Unknown") -> str:
     return windows_safe(text or fallback)
 
 
-def is_placeholder(text: str) -> bool:
-    return text.strip().casefold() in PLACEHOLDER_NAMES
-
-
 def read_track_meta(path: Path) -> dict:
     """Extract artist, album, title, and track number from mutagen tags or filename."""
     meta = {
@@ -265,10 +266,18 @@ def read_track_meta(path: Path) -> dict:
         "album": "",
         "title": "",
         "track": None,
+        "artist_from": "",         # "tags", "filename" or "" (nobody named)
+        "title_from_tag": False,
+        "placeholder_tag": False,  # the file's Artist tag literally says "Unknown Artist" or the like
+        "duration": None,
     }
     stem = clean_text(path.stem)
     try:
         f = MutagenFile(path, easy=True)
+        try:
+            meta["duration"] = float(f.info.length)
+        except (AttributeError, TypeError, ValueError):
+            pass
         if f and getattr(f, "tags", None):
             tags = f.tags
             albumartists = tags.get("albumartist") or tags.get("album_artist") or []
@@ -290,18 +299,23 @@ def read_track_meta(path: Path) -> dict:
     except Exception:
         pass
 
+    meta["placeholder_tag"] = bool(meta["artist"]) and is_placeholder(meta["artist"])
     for key in ("artist", "album"):   # a tag that literally says "null" is a missing tag
         if is_placeholder(meta[key]):
             meta[key] = ""
+    meta["title_from_tag"] = bool(meta["title"])
+    if meta["artist"]:
+        meta["artist_from"] = "tags"
 
     # Fallback parsing from filename if artist or title missing
     if not (meta["artist"] and meta["title"]):
+        artist, title = from_filename(path.stem)
+        if artist:
+            if not meta["artist"]:
+                meta["artist"], meta["artist_from"] = artist, "filename"
+            if not meta["title"]:
+                meta["title"] = title
         parsed = parse_filename(stem)
-        if parsed.get("pattern") == "artist_dash_title":
-            if not meta["artist"] and parsed.get("artist"):
-                meta["artist"] = parsed["artist"]
-            if not meta["title"] and parsed.get("title"):
-                meta["title"] = parsed["title"]
         if not meta["track"] and parsed.get("track"):
             meta["track"] = str(parsed["track"]).zfill(2)
 
@@ -526,6 +540,17 @@ def plan_move(
     )
 
 
+def plan_return(audio_path: Path, dest_audio: Path, claimed: set) -> Optional[MovePlan]:
+    """Put a song that was filed as unknown back at `dest_audio`, with its lyrics and cover files.
+    None when something else is there now."""
+    if os.path.lexists(dest_audio) or _claimed_key(dest_audio) in claimed:
+        return None
+    claimed.add(_claimed_key(dest_audio))
+    sidecars = [(s, dest_audio.parent / (dest_audio.stem + s.name[len(audio_path.stem):]))
+                for s in find_sidecars(audio_path)]
+    return MovePlan(source_audio=audio_path, dest_audio=dest_audio, sidecars=sidecars)
+
+
 def execute_plan(plan: MovePlan, dry_run: bool = False) -> bool:
     """Execute the file movements in a plan. Returns True when the song moved. Never replaces a file that is
     already there: the song is left where it is and reported. A lyrics or cover file that can't move is left
@@ -651,6 +676,9 @@ def main(argv: list = None) -> int:
     parser.add_argument("--no-auto-album", action="store_true", help="Do not search online for missing album names")
     parser.add_argument("--no-artist-art", action="store_true", help="Do not copy artist picture to folder.jpg and artist.jpg")
     parser.add_argument("--no-clean", action="store_true", help="Do not clean empty source directories")
+    parser.add_argument("--no-identify", action="store_true", help="Do not ask Shazam about songs with no artist")
+    parser.add_argument("--move-unknown", action="store_true",
+                        help="File songs with no known artist under the fallback artist instead of leaving them")
     parser.add_argument("--no-progress", action="store_true", help="Hide progress bar")
     parser.add_argument("--config", help="Path to config.toml")
     args = parser.parse_args(argv)
@@ -666,6 +694,9 @@ def main(argv: list = None) -> int:
     copy_artist_art = not args.no_artist_art and org_cfg.get("copy_artist_art", True)
     clean_empty = not args.no_clean and org_cfg.get("clean_empty_dirs", True)
     workers = int(cfg.get("workers", 8))
+    identify = not args.no_identify and org_cfg.get("identify_unknown", True)
+    move_unknown = args.move_unknown or org_cfg.get("move_unknown", False)
+    ident_cfg = cfg.get("identify", {})
 
     artist_art_dir = resolve(artist_art_cfg.get("output_dir", "Artist Art"), str(music_dir))
 
@@ -691,49 +722,67 @@ def main(argv: list = None) -> int:
         return 0
 
     log(f"Scanning {len(files)} files...\n")
-    parsed_files: List[Tuple[Path, dict]] = []
-    tracks_needing_album: List[Tuple[str, str]] = []
-
+    metas: Dict[Path, dict] = {}
     for path in progress(files, len(files), "Scanning tags", args.no_progress):
         if STOP.is_set():
             log(yellow("\nStopped cleanly."))
             return 1
-        meta = read_track_meta(path)
-        raw_album = meta["album"]
-        raw_artist = meta["artist"] or fallback_artist
-        if not raw_album or raw_album.lower() in ("youtube", raw_artist.lower(), meta["title"].lower()) or is_placeholder(raw_album):
-            if raw_artist and meta["title"] and raw_artist != fallback_artist:
-                tracks_needing_album.append((raw_artist, meta["title"]))
-        parsed_files.append((path, meta))
+        # the folder is resolved, the file itself isn't: a song that is a link stays a link when it moves
+        metas[path.parent.resolve() / path.name] = read_track_meta(path)
+
+    # songs with no artist tag: work it out before anything is filed under it
+    recover_artists.resolve(metas, music_dir, fallback_artist, identify, ident_cfg.get("tolerance_seconds", 6.0),
+                            ident_cfg.get("min_confidence", 0.8), workers, args.no_progress)
+    if STOP.is_set():
+        log(yellow("\nStopped cleanly."))
+        return 1
+
+    tracks_needing_album: List[Tuple[str, str]] = []
+    for meta in metas.values():
+        raw_album, raw_artist = meta["album"], meta["artist"]
+        if raw_artist and meta["title"] and raw_artist != fallback_artist and (
+                not raw_album or raw_album.lower() in ("youtube", raw_artist.lower(), meta["title"].lower())
+                or is_placeholder(raw_album)):
+            tracks_needing_album.append((raw_artist, meta["title"]))
 
     album_cache = load_album_cache() if auto_album else {}
     if auto_album and tracks_needing_album:
         resolve_missing_albums(tracks_needing_album, album_cache, max_workers=workers, hide_progress=args.no_progress)
 
     plans: List[MovePlan] = []
+    unknown: List[Tuple[Path, dict]] = []
+    returning: set = set()   # sources going back where they came from
     source_dirs = set()
     planned_dirs: Dict[str, str] = {}
     planned_albums: Dict[str, Dict[str, str]] = {}
     claimed: set = set()   # destinations already taken by an earlier song in this run
 
-    for path, meta in progress(parsed_files, len(parsed_files), "Checking destinations", args.no_progress):
+    for path, meta in progress(metas.items(), len(metas), "Checking destinations", args.no_progress):
         if STOP.is_set():
             log(yellow("\nStopped cleanly."))
             return 1
-        raw_artist = meta["artist"] or fallback_artist
-        cache_key = f"{raw_artist.lower()} // {clean_query_title(meta['title']).lower()}"
-        found_album = album_cache.get(cache_key) if auto_album else None
-        plan = plan_move(
-            path,
-            music_dir,
-            fallback_artist=fallback_artist,
-            fallback_album=fallback_album,
-            planned_dirs=planned_dirs,
-            planned_albums=planned_albums,
-            resolved_album=found_album,
-            track_meta=meta,
-            claimed=claimed,
-        )
+        if not meta["artist"] and not move_unknown:
+            plan = plan_return(path, music_dir / meta["origin"], claimed) if meta["origin"] else None
+            if plan is None:
+                unknown.append((path, meta))
+                continue
+            returning.add(plan.source_audio)
+            unknown.append((plan.dest_audio, meta))
+        else:
+            raw_artist = meta["artist"] or fallback_artist
+            cache_key = f"{raw_artist.lower()} // {clean_query_title(meta['title']).lower()}"
+            found_album = album_cache.get(cache_key) if auto_album else None
+            plan = plan_move(
+                path,
+                music_dir,
+                fallback_artist=fallback_artist,
+                fallback_album=fallback_album,
+                planned_dirs=planned_dirs,
+                planned_albums=planned_albums,
+                resolved_album=found_album,
+                track_meta=meta,
+                claimed=claimed,
+            )
         plans.append(plan)
         if not plan.is_noop:
             source_dirs.add(path.parent)
@@ -753,10 +802,13 @@ def main(argv: list = None) -> int:
             noop_count += 1
             continue
 
-        artists_seen.add(plan.artist)
+        if plan.source_audio not in returning:
+            artists_seen.add(plan.artist)
         rel_src = str(plan.source_audio.relative_to(music_dir)) if plan.source_audio.is_relative_to(music_dir) else str(plan.source_audio)
         rel_dst = str(plan.dest_audio.relative_to(music_dir)) if plan.dest_audio.is_relative_to(music_dir) else str(plan.dest_audio)
         album_tag = f" {green('[album: ' + plan.album + ']')}" if plan.auto_album else ""
+        if plan.source_audio in returning:
+            album_tag = f" {yellow('(back where it was: no known artist)')}"
 
         if args.dry_run:
             log(f"  {cyan('→')} {rel_src} {dim('→')} {green(rel_dst)}{album_tag}")
@@ -778,6 +830,21 @@ def main(argv: list = None) -> int:
         else:
             err_count += 1
             log(f"  {red('✗')} {rel_src}: {plan.error}")
+
+    # Put the artists that were worked out into the songs' tags, where they ended up
+    destinations = {p.source_audio: p.dest_audio for p in plans if not p.is_noop and (args.dry_run or not p.error)}
+    to_tag = [(destinations.get(path, path), meta) for path, meta in metas.items() if meta["artist"] and meta["write"]]
+    if to_tag:
+        log("\n" + bold(f"Artists worked out for songs without one ({len(to_tag)}):"))
+        recover_artists.report_found(to_tag)
+        if not args.dry_run:
+            written, failed, manifest = recover_artists.write_tags(to_tag)
+            for path, problem in failed:
+                warn_count += 1
+                log(f"  {yellow('!')} {path.name}: couldn't write the artist tag: {problem}")
+            if manifest:
+                log(dim("  Wrote them into the tags. To put the old tags back: mt identify --undo"))
+    recover_artists.report_unknown(unknown)
 
     # Copy artist pictures for Jellyfin
     art_copied = 0
@@ -802,6 +869,8 @@ def main(argv: list = None) -> int:
     action = "Would move" if args.dry_run else "Moved"
     log(f"  {green(action)}: {moved_count} songs (and companion lyrics/images)")
     log(f"  {dim('Already in place')}: {noop_count} songs")
+    if unknown:
+        log(f"  {yellow('No known artist')}: {len(unknown)} songs (not filed; listed above)")
     if auto_album_count:
         log(f"  {green('Albums detected')}: {auto_album_count} loose songs matched to official albums")
     if art_copied:
@@ -809,7 +878,7 @@ def main(argv: list = None) -> int:
     if cleaned_count:
         log(f"  {dim('Cleaned')}: {cleaned_count} empty directories removed")
     if warn_count:
-        log(f"  {yellow('Left behind')}: {warn_count} lyrics/cover files that couldn't move (see the ! lines above)")
+        log(f"  {yellow('Warnings')}: {warn_count} (see the ! lines above)")
     if err_count:
         log(f"  {red('Errors')}: {err_count} files failed to move")
 

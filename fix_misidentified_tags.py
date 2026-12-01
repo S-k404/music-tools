@@ -686,6 +686,8 @@ Examples:
                         help="only show files whose title differs or that have Picard tags")
     parser.add_argument("--only-severe", action="store_true",
                         help="careful mode: only true mismatches (skips CJK transliterations, typos, normal albums)")
+    parser.add_argument("--missing-artists", action="store_true",
+                        help="also work out the artist of songs with no Artist tag (filename, folder, then Shazam)")
     parser.add_argument("--workers", type=int, choices=range(1, 65), metavar="1-64",
                         help="files to process in parallel")
     parser.add_argument("--no-progress", action="store_true", help="hide the progress bar")
@@ -728,6 +730,12 @@ Examples:
             sys.exit(0)
 
     scan(paths, opts)
+
+    if args.missing_artists and not STOP.is_set():
+        import recover_artists
+        files = list(find_audio(paths, SUPPORTED_EXTENSIONS, opts["filter"]))
+        recover_artists.run(files, cfg, apply=not opts["dry_run"], identify=cfg["organize"]["identify_unknown"],
+                            workers=opts["workers"], quiet=opts["no_progress"])
 
 
 if __name__ == "__main__":

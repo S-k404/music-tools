@@ -15,6 +15,7 @@ import unicodedata
 from dataclasses import dataclass
 from urllib.parse import urlencode
 
+from common import STOP
 from lyrics_lang import fold_layers, guess_language, norm
 from lyrics_render import Line
 from lyrics_romanize import SUPPORTED
@@ -48,13 +49,46 @@ CACHE_SECONDS, CACHE_MAX = 600, 4000
 _pacing_lock = threading.Lock()
 _last_request_time = 0.0
 LRCLIB_MIN_INTERVAL = 0.35  # ~3 requests/second to prevent HTTP 429 rate limits
+# When lrclib says "busy" every thread waits, and the gap between requests grows until it stops saying so
+BUSY_RETRIES = 6
+MAX_PAUSE = 60.0
+MAX_EXTRA_GAP = 2.0
+GIVE_UP_AFTER = 4        # questions in a row that stayed "busy" through every retry: lrclib is down for now
+_cooldown_until = 0.0
+_extra_gap = 0.0
+_gave_up_in_a_row = 0
+
+
+def _wait_for_turn() -> None:
+    """Pace outgoing requests across threads, and sit out a cool-down, so lrclib doesn't answer HTTP 429."""
+    global _last_request_time
+    with _pacing_lock:
+        gap = LRCLIB_MIN_INTERVAL + _extra_gap
+        wait = gap - (time.monotonic() - _last_request_time)
+        if 0 < wait <= gap:   # never longer than one interval, whatever the clock says
+            time.sleep(wait)
+        while not STOP.is_set():
+            left = _cooldown_until - time.monotonic()
+            if not 0 < left <= MAX_PAUSE:
+                break
+            time.sleep(min(left, 0.5))   # in short steps, so Ctrl-C is noticed
+        _last_request_time = time.monotonic()
+    if STOP.is_set():
+        raise LyricsError("stopped")
+
+
+def _back_off(asked: float, attempt: int) -> None:
+    global _cooldown_until, _extra_gap
+    pause = min(MAX_PAUSE, asked or 2.0 * 2 ** attempt)
+    _cooldown_until = max(_cooldown_until, time.monotonic() + pause)
+    _extra_gap = min(MAX_EXTRA_GAP, _extra_gap * 1.5 + 0.25)
 
 
 def api_get(path: str, **params) -> object:
     """GET one lrclib endpoint and return the parsed JSON, or None on a 404. Busy servers are retried.
     Answers are remembered for a few minutes: a song's spelling variants often boil down to the same
     query, and there's no point asking lrclib the same thing twice in one run."""
-    global _last_request_time
+    global _extra_gap, _gave_up_in_a_row
     params = {k: v for k, v in params.items() if v not in (None, "")}
     key = (path, tuple(sorted(params.items())))
     now = time.monotonic()
@@ -63,17 +97,22 @@ def api_get(path: str, **params) -> object:
     if hit and now - hit[0] < CACHE_SECONDS:
         return hit[1]
 
-    # Pace outgoing requests across threads to avoid tripping lrclib rate limits
-    with _pacing_lock:
-        wait = LRCLIB_MIN_INTERVAL - (time.monotonic() - _last_request_time)
-        if 0 < wait <= LRCLIB_MIN_INTERVAL:   # never longer than one interval, whatever the clock says
-            time.sleep(wait)
-        _last_request_time = time.monotonic()
-
-    try:
-        data = request_json(f"{API}/{path}?{urlencode(params)}", "lrclib.net", headers={"User-Agent": USER_AGENT}, retries=3)
-    except NetError as e:
-        raise LyricsError(str(e)) from e
+    url = f"{API}/{path}?{urlencode(params)}"
+    retries = BUSY_RETRIES if _gave_up_in_a_row < GIVE_UP_AFTER else 1
+    for attempt in range(retries + 1):
+        _wait_for_turn()
+        try:
+            data = request_json(url, "lrclib.net", headers={"User-Agent": USER_AGENT}, retries=3, retry_busy=False)
+        except NetError as e:
+            if e.busy and attempt < retries:
+                _back_off(e.retry_after, attempt)
+                continue
+            if e.busy:
+                _gave_up_in_a_row += 1
+            raise LyricsError(str(e)) from e
+        break
+    _gave_up_in_a_row = 0
+    _extra_gap = _extra_gap * 0.9 if _extra_gap > 0.02 else 0.0
     with _cache_lock:
         if len(_cache) >= CACHE_MAX:
             _cache.clear()  # simple and bounded; a refill only costs a few repeated requests

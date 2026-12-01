@@ -1,5 +1,31 @@
 # Changelog
 
+## Fixed: songs dumped into "Unknown Artist", wrong artists, missing artist pictures, lyrics lost to HTTP 429
+
+**Shazam tagging (`mt identify`)**
+
+- An untagged remix is no longer tagged as the original, an untagged file whose name disagrees with the match is
+  only listed for review, and so is a match in another script. Japanese, Korean and Cyrillic names are now compared
+  (they were ignored, so every such song counted as mislabeled). A match with no length to check is not applied to
+  an unnamed file.
+- Your existing album is kept unless the song was mislabeled, the Album Artist now follows the artist, and
+  "Song - Single" albums are skipped.
+- Renaming moves lyrics for names with `[brackets]` and keeps `.lrc.bak` as `.lrc.bak`.
+- `--undo` also restores year, genre and track number, and running it again goes one run further back.
+
+- **Organize no longer files unnamed songs under `Unknown Artist/`.** It works the artist out from the filename, the
+  download folder or Shazam, writes it into the tags (`mt identify --undo` reverts), and otherwise leaves the song
+  where it is. Songs already there are re-checked, and moved back where they came from if still unknown.
+  New: `--no-identify`, `--move-unknown`, and `mt tags --missing-artists`.
+- **Artist guessing**: `Title - Artist` downloads are read the right way round, and song names such as
+  `Song (breakcore mix)` or `Song | Game OST` are no longer taken for artists.
+- **Artist pictures**: "Name Official" channels match, and an artist with no photo anywhere gets a song's cover
+  (`--no-cover-fallback`).
+- **Lyrics**: an lrclib "busy" answer is waited out by every thread instead of failing the song; "Unknown Artist" and
+  "Singles" are no longer searched as artist names. New: `--recheck`.
+- **Shazam**: a 30 second limit per song, and it stops asking after four failures in a row. Songs it couldn't be
+  asked about are reported as such, not as unknown.
+
 ## Merged: two ways to remove duplicate songs
 
 `mt dupes` now has both rules: `--delete-strays` (keep the copy in an Artist/Album/ folder, remove the loose ones) and

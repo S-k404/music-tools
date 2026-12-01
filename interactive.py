@@ -778,6 +778,7 @@ class App:
             ["Only songs whose tags are clearly wrong", True, "safest; skips spelling/transliteration differences"],
             ["Only list songs that would change", True, ""],
             ["Write the changes", False, "off = preview only"],
+            ["Find the artist of songs that have none", True, "filename, folder, then Shazam"],
         ], "Start")
         if states is None:
             return
@@ -790,6 +791,8 @@ class App:
             if not confirm("Really rewrite the tags of the matching songs?"):
                 return
             args.append("--apply")
+        if states[3]:
+            args.append("--missing-artists")
         run_and_wait("tags", args, self.explicit)
 
     def identify_music(self):
@@ -885,11 +888,12 @@ class App:
             ["Copy artist picture to the artist folder", True, "folder.jpg + artist.jpg: Jellyfin, Plex, Navidrome"],
             ["Clean empty folders after moving", True, "removes old empty source folders"],
             ["Preview only (dry run)", False, "show what would move without moving anything"],
+            ["Ask Shazam about songs with no artist", True, "songs nobody can name stay where they are"],
         ]
         chosen = checklist("Organize into Artist/Album folders", opts, "Organize songs", self.status_lines(self.cfg))
         if chosen is None:
             return
-        auto_album, copy_art, clean, dry_run = chosen
+        auto_album, copy_art, clean, dry_run, identify = chosen
         args = [*scope]
         if dry_run:
             args.append("--dry-run")
@@ -899,6 +903,8 @@ class App:
             args.append("--no-artist-art")
         if not clean:
             args.append("--no-clean")
+        if not identify:
+            args.append("--no-identify")
         run_and_wait("organize", args, self.explicit)
 
     # ---- all-in-one run

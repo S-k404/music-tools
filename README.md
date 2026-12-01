@@ -305,7 +305,7 @@ checks the copy, and moves the original to the Trash. wav and raw aac files are 
 ## find_artist_art.py  (`mt artists`)
 
 Finds a picture for every artist in your library. Artists come from each song's
-Artist tag, or from the filename (`Artist - Title`) when a song has no tag;
+Artist tag, or from a filename that clearly names one (`Artist - Title`) when a song has no tag;
 `A feat. B` and `A; B` count as two artists, and a name like `A & B` that Deezer
 doesn't know as one artist is looked up as `A` and `B`. Placeholders such as
 "Various Artists" are ignored.
@@ -321,8 +321,8 @@ same name (the most popular one, if several do). Deezer doesn't have everyone �
 smaller, YouTube-only or non-musical channels usually aren't on it — so an artist
 it doesn't know, or has no picture for, is also looked up on YouTube (their channel
 picture, matched the same way: only an exact name match, the most subscribed
-channel if several do; a video that merely mentions the artist is ignored, since its
-thumbnail is a frame of the video and not a picture of them). YouTube limits how fast
+channel if several do; "Name Official" and the same letters spaced differently count; a video that merely mentions
+the artist is ignored, since its thumbnail is a frame of the video and not a picture of them). YouTube limits how fast
 it answers searches, so if it starts refusing, it's dropped for the rest of the run
 and those artists are reported as not found — run the tool again later to retry them.
 Otherwise, after all lookups are done, you're shown the
@@ -331,6 +331,11 @@ closest artists and can pick one, paste a Deezer artist link, a YouTube channel 
 image file, or skip. Artists that can't be found are listed at the end with a
 ready-to-paste fix command. Run it again any time: artists that already have a
 picture are skipped, so a second run only retries the ones that failed.
+
+**Artists with no photo anywhere** (small producers, featured guests, in-game acts) get the cover art of one of
+their songs instead, their own songs before ones they only feature on. The report marks each of these, they are not
+photos. Replace one with `--artist NAME --image ...`, or switch this off with `--no-cover-fallback`
+(`artist_art.cover_fallback`). A cover is not used when the lookup was cut short (offline, YouTube rate limiting).
 
 ```bash
 mt artists                                  # artist folders from the config
@@ -408,7 +413,9 @@ DeepL (`$DEEPL_API_KEY`) and Claude (`$ANTHROPIC_API_KEY`), moving to the next i
 out of quota or handing the text back untranslated (`lyrics.translators`). A service that
 keeps failing is set aside for a few minutes instead of being hammered. If the tags or a
 YouTube-style title find nothing, it retries with a cleaned title, the filename, and the
-folder name as the artist.
+folder name as the artist. When lrclib answers "busy" (HTTP 429), every lookup waits and the
+pace slows until it stops, so a big run takes longer instead of losing songs. A song it didn't
+find is not asked about again for 30 days, unless you pass `--recheck`.
 
 ```bash
 mt lyrics --dry-run --limit 10               # trial run on 10 songs: nothing is written
@@ -423,6 +430,7 @@ mt lyrics --list-missing                     # list songs without lyrics yet (no
 mt lyrics --artist "IU" --title "Through the Night"   # look up a song not in your library; prints, doesn't save
 mt lyrics --no-translate                     # original + romanization only
 mt lyrics --no-romanized                     # leave already-romanized lyrics alone
+mt lyrics --recheck                          # look again for songs not found before
 mt lyrics --report missing.txt               # save the not-found/failed list (path + reason) as a text file
 mt set lyrics.translators "google,mymemory"  # which services to try, in order
 ```
@@ -447,9 +455,14 @@ mt fix --filter "boiler room" --apply
 a subtitle away from the filename. Applying to the whole library without a
 filter asks for confirmation.
 
+`--missing-artists` also works out the artist of songs that have no Artist tag, the same way
+`mt organize` does (below), and writes it with `--apply`. `mt auto --tags` includes it.
+
 ## identify_music.py  (`mt identify`, `mt fix-names`)
 
-For songs with no usable tags or a name like `track01`, `unknown` or `03 - song (official video)`: it fingerprints the audio, asks Shazam what it is, and proposes proper tags and an `Artist - Title` filename. Two guards keep it from naming the wrong thing: the length of your file has to be within `tolerance_seconds` (default 6) of the catalogue song, so DJ sets and mixes are rejected, and the match has to reach `min_confidence` (default 0.8). It is a preview unless you pass `--apply`. `mt fix-names` is the same tool restricted to messy or unformatted filenames (`mt identify --fix-filenames`). The menu has it too, under "Tidy my files".
+For songs with no usable tags or a name like `track01`, `unknown` or `03 - song (official video)`: it fingerprints the audio, asks Shazam what it is, and proposes proper tags and an `Artist - Title` filename. Two guards keep it from naming the wrong thing: the length of your file has to be within `tolerance_seconds` (default 6) of the catalogue song, so DJ sets and mixes are rejected, and the match has to reach `min_confidence` (default 0.8). It is a preview unless you pass `--apply`.
+
+A match is only listed for you to review, never applied, when the filename says remix, edit, live, slowed and the like and the matched song doesn't; when an untagged file has a real name that has nothing in common with the match; or when the two are written in different scripts. Applying writes title and artist (and the Album Artist, unless it is "Various Artists"). Album, track number, year and genre are filled in only where the song has none, or when it was plainly mislabeled, and "Song - Single" is never used as an album. `mt fix-names` is the same tool restricted to messy or unformatted filenames (`mt identify --fix-filenames`). The menu has it too, under "Tidy my files".
 
 ```bash
 mt identify                              # preview matches for identify.folders
@@ -567,6 +580,7 @@ Music/
 
 - **Smart tag & filename reading**: Uses artist and album tags from the files,
   falling back to `Artist - Title` in the filename if tags are missing.
+- **No "Unknown Artist" dumping**: see below.
 - **Sidecars move together**: Accompanying `.lrc`, `.html`, `.txt`, and sidecar
   images are kept with the audio file.
 - **Artist photos**: If `artist_art.output_dir` contains an image for the artist, it is copied to
@@ -581,6 +595,23 @@ Music/
 - **Multi-disc albums** keep their `Disc 1`, `CD2` ... folders when they are already inside the right album, as
   Jellyfin and Plex expect (they read the disc number from the tags).
 - **Long names** from a messy tag are cut to 200 bytes so the disk accepts them.
+
+### Songs with no artist
+
+A song whose tags name no artist is worked out in this order:
+
+1. its filename: `Artist - Title`, `Title - Artist` when at least three songs end in the same name, or
+   `Title [Artist]` for an artist the library already knows;
+2. its download folder, when at least three names there start with the folder name run together
+   (`Name/NameSong.flac`);
+3. [Shazam](#identify_musicpy--mt-identify-mt-fix-names), when the fingerprint, the length and the filename agree
+   (`--no-identify` or `organize.identify_unknown = false` skips this; recordings over 15 minutes are never asked about).
+
+An artist found beyond a plain `Artist - Title` name is written into the song's tags, so pictures and lyrics can be
+looked up (`mt identify --undo` takes them out again). A song nobody can name **stays where it is** and is listed
+with the reason (`--move-unknown` or `organize.move_unknown = true` files it under `Unknown Artist` instead).
+Songs already under `Unknown Artist/` are checked again on every run: they move to their artist, or back to where
+an earlier `mt organize` took them from, as recorded in its logs.
 
 ### What music players actually use
 
@@ -605,6 +636,7 @@ mt organize --dry-run                       # preview what will move without tou
 mt organize                                 # organize folders from config.toml
 mt organize "YouTube"                       # organize a specific folder
 mt organize --no-artist-art                 # don't copy artist photo to folder.jpg
+mt organize --no-identify                   # don't ask Shazam about songs with no artist
 ```
 
 ## run_all.py  (`mt auto`)
@@ -612,7 +644,7 @@ mt organize --no-artist-art                 # don't copy artist photo to folder.
 Runs your cleanup pipeline sequentially in one pass:
 
 0. **Tidy folders**: delete junk, move `.lrc.bak` files, merge duplicate albums, only if the library has some (skipped when you name folders or pass `--no-layout`)
-1. *(Optional)* **Tags**: Fix misidentified tags from filenames (`--tags`)
+1. *(Optional)* **Tags**: Fix misidentified tags from filenames and fill in missing artists (`--tags`)
 2. *(Optional)* **Duplicate songs**, two ways that can be combined (see the `mt dupes` section above): `--delete-strays` removes the loose copies of songs that also sit in an album folder; `--dedupe` keeps the best-quality copy of each song and removes the others. Both run after the tags so copies are matched on corrected tags, and before art and lyrics so none are fetched for copies about to go. `--dedupe` lists exactly which copies it would remove and asks again (`--yes` skips that); without `--organize` it also files the kept songs under `Artist/Album/` itself.
 3. **Album art**: Search YouTube and embed missing cover art (`--auto`)
 4. **Artist pictures**: Download artist photos from Deezer / YouTube (`--auto`)

@@ -60,6 +60,10 @@ search_results = 5
 # Replace pictures that already exist.
 force = false
 
+# Many small artists have no photo anywhere. true: use the cover art of one of their songs instead (their own songs
+# before ones they only feature on). Replace one later with: mt artists --artist NAME --image LINK_OR_FILE
+cover_fallback = true
+
 [lyrics]
 # Folders to find lyrics for (absolute, or relative to music_dir). "." = the whole music folder.
 folders = ["."]
@@ -138,7 +142,15 @@ ignore = []
 # Folders to organize into Artist/Album/ structures (absolute, or relative to music_dir). "." = the whole music folder.
 folders = ["."]
 
-# Folder name when a song has no artist tag or parseable artist in the filename.
+# A song with no artist tag is checked against its filename, the folder it was downloaded into and then Shazam,
+# and the artist found is written into its tags. false = don't ask Shazam.
+identify_unknown = true
+
+# false: a song nobody can name stays where it is. true: file it under fallback_artist.
+move_unknown = false
+
+# Folder name for songs nobody can name (used when move_unknown = true). Songs already in this folder are
+# re-checked on every run and moved out once their artist is known.
 fallback_artist = "Unknown Artist"
 
 # Folder name when a song has no album tag (e.g. YouTube singles). Set to "" or "none" to place directly under Artist/.
