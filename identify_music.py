@@ -97,7 +97,8 @@ LEADING_TRACK_RE = re.compile(
     re.IGNORECASE,
 )
 MEDIA_TAG_RE = re.compile(
-    r"[\(\[](?:official\s*(?:video|audio|music\s*video|lyric\s*video|visualizer|clip|version)?|mv|hd|4k|hq|lyrics?|visualizer|audio|full\s*track|preview|teaser)[\)\]]",
+    r"(?:[\(\[](?:official\s*(?:video|audio|music\s*video|lyric\s*video|visualizer|clip|version)?|mv|hd|4k|hq|lyrics?|visualizer|audio|full\s*track|preview|teaser|clip\s*officiel)[\)\]]"
+    r"|\b(?:official\s+(?:mv|music\s+video|video|audio|lyric\s+video|visualizer)|clip\s+officiel)\b)",
     re.IGNORECASE,
 )
 WEBSITE_TAG_RE = re.compile(
@@ -481,10 +482,11 @@ def extract_tokens(text: Optional[str]) -> Set[str]:
     """The words of a name in any script, accents removed ("Beyoncé" == "Beyonce", 米津玄師 stays 米津玄師)."""
     if not text:
         return set()
-    s = unicodedata.normalize("NFKD", clean_text(text))
+    s = unicodedata.normalize("NFKD", clean_text(text)).replace("’", "'").replace("‘", "'")
     s = unicodedata.normalize("NFC", "".join(c for c in s if not unicodedata.combining(c))).casefold()
     tokens = re.findall(r"[^\W_]+", s)
-    stop = {"the", "a", "an", "and", "or", "in", "on", "at", "to", "for", "of", "with", "by", "official", "video", "audio"}
+    stop = {"the", "a", "an", "and", "or", "in", "on", "at", "to", "for", "of", "with", "by",
+            "official", "video", "audio", "mv", "clip", "officiel", "visualizer", "lyric", "lyrics", "hd", "4k"}
     return {w for w in tokens if w not in stop and (len(w) > 1 or not w.isascii())}
 
 
@@ -631,6 +633,9 @@ def evaluate_shazam_result(
         elif dur_diff <= 15.0:
             confidence = 0.88
             detail = f"Minor duration difference ({dur_diff:.1f}s) - likely music video or radio edit"
+        elif agree and dur_diff <= 45.0 and MEDIA_TAG_RE.search(local.stem):
+            confidence = 0.88
+            detail = f"Music video duration difference ({dur_diff:.1f}s) with matching artist/title"
         else:
             confidence = 0.65
             detail = f"Duration difference of {dur_diff:.1f}s exceeds tolerance ({tolerance_seconds:.1f}s)"
@@ -669,7 +674,11 @@ def evaluate_shazam_result(
         detail = f"Fixes: {filename_issue}"
 
     # the extension is added afterwards, so a very long name is cut and the extension isn't
-    proposed_filename = sanitize_name(f"{cat.artist} - {cat.title}") + local.path.suffix
+    clean_title = cat.title.strip()
+    artist_prefix = f"{cat.artist.strip()} - "
+    if clean_title.casefold().startswith(artist_prefix.casefold()):
+        clean_title = clean_title[len(artist_prefix):].strip() or clean_title
+    proposed_filename = sanitize_name(f"{cat.artist} - {clean_title}") + local.path.suffix
 
     return MatchEvaluation(
         local=local,

@@ -46,6 +46,8 @@ EVERYDAY COMMANDS
   {PROG} undo                        put back what the last tidy moved
   {PROG} dupes                       find duplicate songs; add --delete-strays to remove the loose copies
   {PROG} lyrics                      find and translate lyrics
+  {PROG} chapters                    extract YouTube mix/playlist chapters into clickable .lrc lyrics
+  {PROG} normalize                   normalize audio loudness per-track (ReplayGain 2.0, irrespective of album)
   {PROG} covers                      add missing album art
   {PROG} artists                     find artist pictures
   {PROG} check                       one-screen health check of the library
@@ -222,6 +224,8 @@ BOTH
   {PROG} help layout      full options for the folder layout tool
   {PROG} help organize    full options for the organizer tool
   {PROG} help identify    full options for the acoustic identification tool
+  {PROG} help chapters    full options for the YouTube mix chapters tool
+  {PROG} help normalize   full options for the per-track audio normalization tool
   {PROG} help all         full options for the all-in-one runner
 """
 
@@ -229,7 +233,8 @@ SCRIPTS = {"art": "fix_album_art.py", "artists": "find_artist_art.py", "lyrics":
           "tags": "fix_misidentified_tags.py", "duplicates": "find_duplicates.py", "stats": "library_stats.py",
           "layout": "library_layout.py",
           "organize": "organize_music.py", "all": "run_all.py",
-          "identify": "identify_music.py"}
+          "identify": "identify_music.py",
+          "chapters": "mix_chapters.py", "normalize": "normalize_audio.py"}
 
 
 # Easier names for the same things (the original names keep working)
@@ -237,7 +242,9 @@ ALIASES = {"auto": "all", "run": "all", "covers": "art", "cover": "art", "album-
            "pics": "artists", "photos": "artists", "fix": "tags", "fix-tags": "tags", "dupes": "duplicates",
            "check": "stats", "health": "stats", "lyric": "lyrics", "clean": "tidy", "cleanup": "tidy",
            "shazam": "identify", "recognize": "identify", "id": "identify",
-           "fix-names": "identify", "fix-filenames": "identify"}
+           "fix-names": "identify", "fix-filenames": "identify",
+           "mixes": "chapters", "sections": "chapters",
+           "norm": "normalize", "gain": "normalize", "replaygain": "normalize", "loudness": "normalize"}
 VERBS = ("tidy", "undo")   # one-word versions of long `layout` commands
 OTHER_COMMANDS = ("menu", "help", "missing", "retry", "where", "dir", "folders", "settings", "set", "reset", "edit")
 COMMANDS = (*SCRIPTS, *ALIASES, *VERBS, *OTHER_COMMANDS)

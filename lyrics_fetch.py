@@ -210,6 +210,44 @@ def _duration_gap(hit: dict, duration):
         return None
 
 
+_DECORATION_RE = re.compile(
+    r"^(?:(?:feat\.?|ft\.?|featuring|with|prod\.?)\b.*|official(?:\s+\w+)*|music\s+video|mv|lyric(?:s)?(?:\s+video)?|"
+    r"audio|video|visualizer|clip(?:\s+officiel)?|hd|4k|hq|explicit|clean|remaster(?:ed)?|live|acoustic|"
+    r"instrumental|remix|edit|mix|version|ver\.?|slowed(?:\s*\+?\s*reverb)?|sped\s*up|speed\s*up|nightcore|tv\s+size|"
+    r"short\s+ver\.?|full\s+ver\.?|ost|soundtrack|from\s+.+)$",
+    re.IGNORECASE,
+)
+
+
+def title_variants(text: str) -> list:
+    """Alternate forms of a song title: full tidy title, plus any meaningful parenthetical subtitle
+    (e.g. "체포하겠어 (You're Under Arrest)" -> ["체포하겠어", "You're Under Arrest"])."""
+    text = unicodedata.normalize("NFC", text).strip()
+    out, seen = [], set()
+
+    def add(s: str):
+        s = " ".join(s.split()).strip(" -_'\"“”‘’")
+        if s and s.casefold() not in seen:
+            seen.add(s.casefold())
+            out.append(s)
+
+    add(tidy_title(text))
+    # Extract meaningful parenthetical subtitles (e.g. English translation or alternate title)
+    for m in re.finditer(r"[\(\[（【]([^\)\]）】]{2,80})[\)\]）】]", text):
+        inner = m.group(1).strip()
+        if inner and not _DECORATION_RE.match(inner):
+            add(inner)
+    # Strip trailing unbracketed YouTube noise ("Song Official MV" -> "Song")
+    no_noise = re.sub(
+        r"\s+(?:official\s+(?:mv|music\s+video|video|audio|lyric\s+video|visualizer)|mv|clip\s+officiel)\s*$",
+        "",
+        tidy_title(text),
+        flags=re.IGNORECASE,
+    )
+    add(no_noise)
+    return out or [text]
+
+
 def best_hit(hits: list, artist: str, title: str, duration: float = None) -> dict:
     """
     The record that is really this song, or None. A record must have the same
@@ -218,12 +256,14 @@ def best_hit(hits: list, artist: str, title: str, duration: float = None) -> dic
     Instrumentals and records of a different length (another recording) are ignored.
     """
     from fix_album_art import match_score
-    want, best, best_score = tidy_title(title), None, 0.0
+    wants = title_variants(title)
+    best, best_score = None, 0.0
     for hit in hits:
         if not _usable(hit):
             continue
         exact = bool(hit.get("_exact"))  # lrclib's own exact match on artist + title (+ length)
-        t_score = match_score(want, tidy_title(str(hit.get("trackName") or "")))
+        hit_names = title_variants(str(hit.get("trackName") or ""))
+        t_score = max((match_score(w, hn) for w in wants for hn in hit_names), default=0.0)
         gap = _duration_gap(hit, duration)
         a_score = _artist_score(artist, str(hit.get("artistName") or "")) if artist else None
         if not exact:
@@ -256,9 +296,13 @@ def fetch(artist: str, title: str, album: str = "", duration: float = None) -> L
     """
     artist, title = artist.strip(), title.strip()
     attempts = [(artist, title)]
-    tidy_pair = (first_artist(artist), tidy_title(title))
-    if tidy_pair[1] and tidy_pair != attempts[0]:
-        attempts.append(tidy_pair)
+    main_artist = first_artist(artist)
+    for variant in title_variants(title):
+        pair = (main_artist, variant)
+        if variant and pair not in attempts:
+            attempts.append(pair)
+    if main_artist != artist and (main_artist, title) not in attempts:
+        attempts.append((main_artist, title))
 
     seen, best = [], None
 
@@ -289,8 +333,15 @@ def fetch(artist: str, title: str, album: str = "", duration: float = None) -> L
         # lrclib may spell the artist another way (kanji, a different transliteration):
         # look by title alone, which is only safe because the length has to match too
         if duration:
-            consider(api_get("search", track_name=attempts[-1][1]))
+            for variant in title_variants(title):
+                if consider(api_get("search", track_name=variant)):
+                    break
             title_only_done = True
+    if best is None and (main_artist or title):
+        # Free-text q= search catches cases where artist/title split differs on lrclib
+        q = f"{main_artist} {title_variants(title)[0]}".strip()
+        if q:
+            consider(api_get("search", q=q))
 
     # A Latin-script record that isn't English may be somebody's romanization of a song whose real lyrics
     # (kanji, hangul) are also on lrclib. Translation can't read romaji, and you want the original kept: prefer those.

@@ -144,7 +144,7 @@ def resolve(metas: dict, music_dir: Path, fallback_artist: str = "Unknown Artist
         if not meta.get("title_from_tag"):
             meta["title"] = title or meta["title"]
         # a plain "Artist - Title" name speaks for itself; anything cleverer has to be put in the tags to be seen
-        meta["write"] = bool(meta.get("placeholder_tag")) or how == "folder" or key(from_filename(path.stem)[0]) != key(artist)
+        meta["write"] = bool(meta.get("placeholder_tag")) or how == "folder" or key(artist) in backwards or key(from_filename(path.stem)[0]) != key(artist)
 
     unknown = [p for p in lost if not metas[p]["artist"]]
     asked = []

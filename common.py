@@ -117,6 +117,10 @@ DEFAULTS = {
         "update_tags": True,
         "clear_picard": True,
     },
+    "normalize": {
+        "folders": ["."],
+        "target_lufs": -18.0,
+    },
 }
 
 

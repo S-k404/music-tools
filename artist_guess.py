@@ -30,6 +30,7 @@ _DASH_RE = re.compile(r"\s[-–—]{1,2}\s")
 _SOUNDTRACK_RE = re.compile(r"\b(?:ost|soundtrack)\b", re.IGNORECASE)
 # "'Some Song Name' ft. Somebody": a quoted phrase at the front is the song, not the artist
 _QUOTED_TITLE_RE = re.compile(r"^['\"“‘].+?\s.+?['\"”’](?:$|\s+(?:feat|ft)\.?\s)", re.IGNORECASE)
+_PRODUCER_NAME_RE = re.compile(r"^(?:prod\.?\s*(?:by\s+)?|prodby)\S+", re.IGNORECASE)
 
 
 def key(name: str) -> str:
@@ -80,7 +81,8 @@ def from_filename(stem: str, known=(), backwards=()) -> tuple:
     parsed = parse_filename(text)
     if parsed["pattern"] == "artist_dash_title":
         left, right = parsed["artist"], parsed["title"]
-        if key(bare(right)) in backwards and key(left) not in backwards and key(left) not in known:
+        if (key(bare(right)) in backwards or _PRODUCER_NAME_RE.match(bare(right))) \
+                and key(left) not in backwards and key(left) not in known and not _PRODUCER_NAME_RE.match(left):
             return bare(right), left
         if _QUOTED_TITLE_RE.match(left):
             return "", ""

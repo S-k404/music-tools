@@ -45,7 +45,8 @@ SCRIPTS = {"art": "fix_album_art.py", "artists": "find_artist_art.py", "lyrics":
           "tags": "fix_misidentified_tags.py", "duplicates": "find_duplicates.py", "stats": "library_stats.py",
           "layout": "library_layout.py",
           "organize": "organize_music.py", "all": "run_all.py",
-          "identify": "identify_music.py"}
+          "identify": "identify_music.py",
+          "chapters": "mix_chapters.py", "normalize": "normalize_audio.py"}
 
 # ---------------------------------------------------------------- styling
 ANIMATE = not os.environ.get("MUSIC_TOOLS_NO_ANIMATION")

@@ -76,6 +76,7 @@ class Job:
     path: Path
     query: str = ""
     video_id: str = ""
+    media_url: str = ""
     source: str = ""
     image: bytes = b""
     candidates: list = field(default_factory=list)
@@ -227,6 +228,101 @@ def youtube_search(query: str, n: int):
     return [e for e in entries if isinstance(e, dict) and e.get("id")], ""
 
 
+def soundcloud_search(query: str, n: int):
+    """Fallback search on SoundCloud (for underground / SoundCloud-only artists like prod.neonstorm)."""
+    command = ytdlp_command()
+    if not command:
+        return [], ""
+    try:
+        r = subprocess.run(
+            [*command, "--no-warnings", "--flat-playlist", "-J", f"scsearch{n}:{query}"],
+            timeout=90, **subprocess_text(),
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return [], ""
+    if r.returncode != 0:
+        return [], ""
+    try:
+        entries = json.loads(r.stdout).get("entries") or []
+    except (json.JSONDecodeError, AttributeError):
+        return [], ""
+    return [e for e in entries if isinstance(e, dict) and (e.get("url") or e.get("webpage_url"))], ""
+
+
+def download_media_thumbnail(url: str) -> bytes:
+    """Download a thumbnail from any yt-dlp-supported URL (e.g. SoundCloud) or direct image URL."""
+    if re.search(r"\.(?:jpe?g|png|webp)(?:\?.*)?$", url, re.IGNORECASE):
+        try:
+            data = fetch_url(url, timeout=20)
+            Image.open(io.BytesIO(data)).verify()
+            return data
+        except Exception:
+            return b""
+    command = ytdlp_command()
+    if not command:
+        return b""
+    try:
+        r = subprocess.run([*command, "--no-warnings", "--print", "%(thumbnail)s", url],
+                           timeout=60, **subprocess_text())
+    except (subprocess.TimeoutExpired, OSError):
+        return b""
+    thumb = (r.stdout.strip().splitlines() or [""])[-1].strip()
+    if not thumb.startswith("http"):
+        return b""
+    candidates = [thumb]
+    # SoundCloud sometimes returns -original.jpg URLs that 404; -t500x500.jpg is reliably served
+    if "sndcdn.com" in thumb and "-original." in thumb:
+        candidates.append(thumb.replace("-original.", "-t500x500."))
+    for u in candidates:
+        try:
+            data = fetch_url(u, timeout=20)
+            if Image.open(io.BytesIO(data)).width > 120:
+                return data
+        except Exception:
+            continue
+    return b""
+
+
+def _extract_embedded_art(path: Path) -> bytes:
+    """Read raw embedded cover art bytes from an audio file, or b'' if none."""
+    ext = path.suffix.lower()
+    try:
+        if ext == ".flac":
+            pics = FLAC(path).pictures
+            return pics[0].data if pics else b""
+        if ext == ".mp3":
+            apics = ID3(path).getall("APIC")
+            return apics[0].data if apics else b""
+        if ext in (".m4a", ".mp4"):
+            covr = (MP4(path).tags or {}).get("covr")
+            return bytes(covr[0]) if covr else b""
+        if ext in (".ogg", ".opus"):
+            f = MutagenFile(path)
+            raw = (f.tags or {}).get("metadata_block_picture") if f else None
+            if raw:
+                return Picture(base64.b64decode(raw[0])).data
+    except Exception:
+        pass
+    return b""
+
+
+def sibling_album_art(path: Path) -> tuple:
+    """If this song sits in an album folder (not Singles/Music) where another track already has art, reuse it."""
+    folder_name = path.parent.name.casefold()
+    if folder_name in {"singles", "music", "downloads", "mixes", "playlists", "unknown album", "unknown", ""}:
+        return b"", ""
+    try:
+        siblings = sorted(p for p in path.parent.iterdir()
+                          if p.is_file() and p != path and not p.name.startswith("._") and p.suffix.lower() in AUDIO_EXTS)
+    except OSError:
+        return b"", ""
+    for sib in siblings[:20]:
+        data = _extract_embedded_art(sib)
+        if data:
+            return data, f"album cover from {sib.name}"
+    return b"", ""
+
+
 def search_queries(path: Path, tags: dict) -> list:
     """
     Searches to try, best first: the song's tags, then the filename, then both
@@ -302,6 +398,13 @@ def _resolve_job(job: Job, opts: dict) -> Job:
                 job.source, job.status = f"sidecar {side.name}", "ready"
                 return job
 
+    if job.media_url:
+        job.image = download_media_thumbnail(job.media_url)
+        job.status = "ready" if job.image else "failed"
+        if not job.image:
+            job.source = f"could not download thumbnail for {job.media_url}"
+        return job
+
     tags = read_tags(path)
     for text in (() if job.video_id else (path.stem, tags["text"])):
         m = YT_ID_RE.search(text)
@@ -332,6 +435,30 @@ def _resolve_job(job: Job, opts: dict) -> Job:
             if job.video_id:
                 break
         if not job.video_id:
+            # Try SoundCloud search (essential for SoundCloud-only producers like prod.neonstorm)
+            if not STOP.is_set() and queries:
+                sc_results, _ = soundcloud_search(queries[0], opts["search_results"])
+                best_sc = None
+                for e in sc_results:
+                    sc_title = f"{e.get('uploader') or ''} {e.get('title') or ''}".strip()
+                    score = max(match_score(queries[0], e.get("title", "")), match_score(queries[0], sc_title))
+                    if score >= min(opts["min_match"], 0.75) and (best_sc is None or score > best_sc[0]):
+                        best_sc = (score, e)
+                if best_sc:
+                    score, e = best_sc
+                    sc_url = e.get("webpage_url") or e.get("url") or ""
+                    if sc_url:
+                        img = download_media_thumbnail(sc_url)
+                        if img:
+                            job.query, job.media_url, job.image = queries[0], sc_url, img
+                            job.source = f'SoundCloud "{queries[0]}" -> {e.get("title", "")} ({score:.0%} match)'
+                            job.status = "ready"
+                            return job
+            # Fall back to another track's embedded cover in the exact same album folder
+            sib_img, sib_src = sibling_album_art(path)
+            if sib_img:
+                job.image, job.source, job.status = sib_img, sib_src, "ready"
+                return job
             if not pool:
                 job.query = queries[0]
                 job.status, job.source = "failed", error or f"no search results for {len(queries)} different searches"
@@ -471,12 +598,18 @@ def main():
         if not FAILED_LIST.exists():
             sys.exit(f"Nothing to retry ({FAILED_LIST.name} not found).")
         args.paths = [l for l in FAILED_LIST.read_text(encoding="utf-8").splitlines() if l.strip()]
-    url_id = None
+    url_id, media_url = None, None
     if args.url:
-        m = YT_ID_RE.search(args.url) or BARE_ID_RE.fullmatch(args.url.strip())
-        if not m or len(args.paths) != 1:
-            sys.exit("--url needs exactly one song path and a YouTube link or 11-character video ID.")
-        url_id = m.group(1) if m.re is YT_ID_RE else m.group(0)
+        raw_url = args.url.strip()
+        if len(args.paths) != 1:
+            sys.exit("--url needs exactly one song path and a YouTube/SoundCloud/image link or 11-character YouTube ID.")
+        m = YT_ID_RE.search(raw_url) or BARE_ID_RE.fullmatch(raw_url)
+        if m:
+            url_id = m.group(1) if m.re is YT_ID_RE else m.group(0)
+        elif raw_url.startswith(("http://", "https://")):
+            media_url = raw_url
+        else:
+            sys.exit("--url needs a YouTube link/ID, SoundCloud link, or direct image URL.")
         opts["force"] = True
 
     paths = args.paths or [resolve(f, cfg["music_dir"]) for f in opts["folders"]]
@@ -521,7 +654,8 @@ def main():
             return
 
         # 2. search + download in parallel
-        jobs = [Job(p, video_id=url_id or "", source=f"you gave {url_id}" if url_id else "") for p in missing]
+        jobs = [Job(p, video_id=url_id or "", media_url=media_url or "",
+                    source=f"you gave {url_id or media_url}" if (url_id or media_url) else "") for p in missing]
         jobs = list(progress(pool.map(lambda j: resolve_job(j, opts), jobs), len(jobs), "Finding art", quiet))
 
     # 3. ask about unsure matches (after the bars, so prompts aren't interleaved)
