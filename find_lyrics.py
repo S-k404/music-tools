@@ -70,6 +70,8 @@ from lyrics_romanize import status as romanize_status
 from lyrics_translate import Stopped, TranslateError, Translator, Untranslatable
 from lyrics_ui import CatProgress, cat_says, fact, show_banner
 from lyrics_ui import width as terminal_width
+from whisper_lyrics import BACKENDS as WHISPER_BACKENDS
+from whisper_lyrics import WhisperError, WhisperUnavailable, detect_backend, install_hint, transcribe_audio
 
 PROG = os.environ.get("MUSIC_TOOLS_NAME") or "mt"
 WEB_AUDIO_EXTS = {".mp3", ".m4a", ".ogg", ".opus", ".wav"}
@@ -107,6 +109,12 @@ class Options:
     translate_romanized: bool = True   # lyrics that are already romanized (romaji) get translated too
     lyrics_file: Path = None
     on_start: Callable = None  # called with the song's name when work on it begins
+    transcribe: bool = False           # [experimental] fall back to local Whisper if no lyrics are found
+    transcribe_only: bool = False      # [experimental] skip lrclib.net and transcribe directly with local Whisper
+    whisper_backend: str = "auto"
+    whisper_model: str = ""
+    whisper_language: str = ""
+    separate_vocals: bool = False      # [experimental] isolate vocals with Demucs before Whisper
 
 
 # ---------------------------------------------------------------- reading the library
@@ -223,13 +231,36 @@ def query_variants(job: Job) -> list:
     return out[:6]
 
 
+def _transcribe_with_whisper(job: Job, options: Options) -> Lyrics:
+    if not job.path.is_file():
+        raise NotFound("local Whisper transcription needs an audio file")
+    try:
+        lines, detected_lang, source_label = transcribe_audio(
+            job.path,
+            backend=options.whisper_backend,
+            model=options.whisper_model,
+            language=options.whisper_language,
+            separate=options.separate_vocals,
+        )
+    except WhisperUnavailable as e:
+        raise LyricsError(str(e)) from e
+    except WhisperError as e:
+        raise NotFound(str(e)) from e
+    if detected_lang and not job.lang:
+        job.lang = detected_lang
+    return Lyrics(lines, True, job.artist, job.title, source=source_label)
+
+
 def find_original(job: Job, options: Options) -> Lyrics:
-    """Your own file, your own .lrc or tags, or lrclib.net: timing beats no timing, yours beats lrclib's."""
+    """Your own file, your own .lrc or tags, or lrclib.net: timing beats no timing, yours beats lrclib's.
+    With --transcribe [experimental], falls back to local Whisper when nothing is found."""
     if options.lyrics_file:
         try:
             return lyrics_from_file(options.lyrics_file, job.artist, job.title)
         except (LocalLyricsError, OSError) as e:
             raise LyricsError(str(e)) from e
+    if options.transcribe_only:
+        return _transcribe_with_whisper(job, options)
     local = local_lyrics(job.path, job.artist, job.title, job.tagfile) if job.path.is_file() else None
     if local and local.synced:
         return local
@@ -244,12 +275,14 @@ def find_original(job: Job, options: Options) -> Lyrics:
                     missing = str(e)  # lrclib answered: it doesn't have this spelling; try the next
             job.certain = online is None  # every spelling was answered "not found"
         except LyricsError:
-            if not local:
+            if not local and not options.transcribe:
                 raise  # can't tell "not found" from "couldn't ask", so say what really happened
     if online and (online.synced or not local):
         return online
     if local:
         return local
+    if options.transcribe:
+        return _transcribe_with_whisper(job, options)
     raise NotFound(missing or "no lyrics next to the song or in its tags (and --offline is on)")
 
 
@@ -413,7 +446,7 @@ def save_job(job: Job, formats: list, force: bool, update_own: bool = True, laye
                 out["lrc"] = "exists"  # your .lrc is already English: nothing to add
             else:
                 # a .lrc you wrote yourself is the source of these lyrics, so the translation goes into it
-                out["lrc"] = _write(own_lrc, render_lrc(lines, job.title, job.artist, layers), force,
+                out["lrc"] = _write(own_lrc, render_lrc(lines, job.title, job.artist, layers, source=job.lyrics.source), force,
                                     replace_ok=(update_own and job.lyrics.source == own_lrc.name)
                                     or (rewrite and made_by_us(own_lrc)))
         if "txt" in formats:
@@ -445,6 +478,8 @@ def report(todo: list, have: list, args, translator) -> int:
             bits = [language_name(j.lang) if j.lang else "unknown language"]
             if j.lyrics.synced:
                 bits.append("synced")
+            if "whisper" in (j.lyrics.source or "").lower():
+                bits.append("whisper [experimental]")
             if j.romanized:
                 bits.append("from romanized text")
             if j.partial:
@@ -607,6 +642,18 @@ def main():
     ap.add_argument("--lyrics", metavar="FILE", help="use the lyrics in this .lrc/.txt file for the one song given")
     ap.add_argument("--offline", action="store_true", help="don't look anything up online; use .lrc files and tags only")
     ap.add_argument("--no-translate", action="store_true", help="skip the English translation")
+    ap.add_argument("--transcribe", action="store_true",
+                    help="[experimental] fall back to local Whisper speech-to-text when no lyrics are found locally or on lrclib.net")
+    ap.add_argument("--transcribe-only", action="store_true",
+                    help="[experimental] skip lrclib.net and transcribe directly with local Whisper")
+    ap.add_argument("--whisper-backend", default="auto", choices=("auto", *WHISPER_BACKENDS),
+                    help="[experimental] local Whisper backend to use (default: auto)")
+    ap.add_argument("--whisper-model", default="",
+                    help="[experimental] Whisper model name or path (defaults to large-v3-turbo / turbo)")
+    ap.add_argument("--whisper-language", default="",
+                    help="[experimental] hint language code for Whisper (e.g. ja, ko, en; default: auto-detect)")
+    ap.add_argument("--separate-vocals", action="store_true",
+                    help="[experimental] isolate vocals with Demucs before Whisper transcription (slower, better on dense mixes)")
     ap.add_argument("--workers", type=int, choices=range(1, 65), metavar="1-64", help="parallel lookups")
     ap.add_argument("--no-progress", action="store_true", help="hide progress bars")
     args = ap.parse_args()
@@ -640,8 +687,27 @@ def main():
     workers = max(1, min(64, args.workers or cfg["workers"]))
     quiet = args.no_progress
     translator = Translator(opts["translators"], opts["claude_model"])
-    options = Options(translate=not args.no_translate, offline=args.offline, only_foreign=opts["only_foreign"],
-                      translate_romanized=opts["translate_romanized"])
+    use_whisper = bool(args.transcribe or args.transcribe_only)
+    whisper_backend = None
+    if use_whisper:
+        try:
+            whisper_backend = detect_backend(args.whisper_backend)
+        except WhisperError as e:
+            sys.exit(str(e))
+        if not whisper_backend:
+            sys.exit(install_hint())
+    options = Options(
+        translate=not args.no_translate,
+        offline=args.offline,
+        only_foreign=opts["only_foreign"],
+        translate_romanized=opts["translate_romanized"],
+        transcribe=args.transcribe,
+        transcribe_only=args.transcribe_only,
+        whisper_backend=whisper_backend or args.whisper_backend,
+        whisper_model=args.whisper_model,
+        whisper_language=args.whisper_language,
+        separate_vocals=args.separate_vocals,
+    )
     show_banner()
 
     # --artist/--title: look up one song that isn't necessarily in your library, print it, done.
@@ -700,7 +766,7 @@ def main():
 
     fresh_look = opts["force"] or args.include_english  # asking for something new overrides what was remembered
     checked = {} if fresh_look else load_checked()
-    if args.recheck:
+    if args.recheck or use_whisper:
         checked = {k: v for k, v in checked.items() if v.get("status") != "notfound"}
     for j in jobs:
         j.was_partial = (checked.get(str(j.path)) or {}).get("status") == "partial"
@@ -736,6 +802,11 @@ def main():
     fact("Romanize", "  ".join(f"{lang}: {engine or yellow('not installed')}" for lang, engine in engines.items()))
     if not all(engines.values()):
         print(dim(f"  {'':11} Missing romanization leaves that column out. Run ./setup.sh to install it."))
+    if use_whisper:
+        mode = "direct (skipping lrclib)" if args.transcribe_only else "fallback when not found"
+        extras = " + Demucs vocals" if args.separate_vocals else ""
+        fact("Transcribe", f"{yellow('[experimental]')} {whisper_backend}{extras} ({mode})")
+        print(dim(f"  {'':11} Local Whisper lyrics are experimental and may have misheard words or timing drift."))
     print()
 
     keeping = not args.dry_run and not options.lyrics_file

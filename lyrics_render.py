@@ -91,7 +91,7 @@ def _one_line(text: str) -> str:
 
 
 # ---------------------------------------------------------------- .lrc / .txt for music players
-def render_lrc(lines: list, title: str = "", artist: str = "", layers=LAYERS) -> str:
+def render_lrc(lines: list, title: str = "", artist: str = "", layers=LAYERS, source: str = "") -> str:
     """
     Synced lyrics: every line is followed by its romanization and translation at
     the same timestamp, which is how bilingual .lrc files are usually made.
@@ -102,7 +102,11 @@ def render_lrc(lines: list, title: str = "", artist: str = "", layers=LAYERS) ->
         out.append(f"[ti:{_one_line(title)}]")
     if artist:
         out.append(f"[ar:{_one_line(artist)}]")
-    out.append(f"[by:music-tools ({layer_label(layers).replace(' + ', ' / ')})]")
+    layer_desc = layer_label(layers).replace(" + ", " / ")
+    if "experimental" in (source or "").lower():
+        out.append(f"[by:music-tools (experimental whisper / {layer_desc})]")
+    else:
+        out.append(f"[by:music-tools ({layer_desc})]")
     for line in lines:
         if line.time is None:
             continue
@@ -367,6 +371,8 @@ def render_html(lines: list, title: str, artist: str = "", lang: str = "", sourc
     note = "Synced: press play and the current line lights up; click any line to jump there." if player else \
         ("Time-synced lyrics" if synced else "These lyrics have no timestamps.")
     source_note = f" · lyrics from {esc(source)}" if source else ""
+    if "experimental" in (source or "").lower():
+        note = f"Experimental AI transcription (may contain misheard words or timing drift). {note}"
     presets_html = f'<div class="presets">{buttons}</div>' if buttons else ""
 
     return f"""<!doctype html>

@@ -130,6 +130,8 @@ LYRICS  (find_lyrics.py)  — original + romanization + English, saved next to e
   {PROG} lyrics "song.flac" --force  redo a song that already has lyrics
   {PROG} lyrics --report missing.txt save the not-found/failed list (path + reason) as a text file
   {PROG} lyrics --recheck            look again for songs not found before
+  {PROG} lyrics --transcribe         [experimental] fall back to local Whisper STT if no lyrics are found
+  {PROG} lyrics --transcribe --separate-vocals   [experimental] isolate vocals with Demucs first
   {PROG} set lyrics.layers original,english        keep this pair by default
   {PROG} set lyrics.translators "google,mymemory"   which translation services to try, in order
 
