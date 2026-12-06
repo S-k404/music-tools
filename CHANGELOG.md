@@ -1,5 +1,20 @@
 # Changelog
 
+## New: mix chapters, per-track loudness, SoundCloud art and Whisper lyrics (5 Dec 2026)
+
+- `mt chapters`: a long mix's YouTube chapters, or the timestamped tracklist in its description, become a synced
+  `.lrc` (click a line to jump to that track) and an `.html` tracklist. `--embed` also writes them into the
+  `LYRICS` tag.
+- `mt normalize`: per-track ReplayGain 2.0 tags through `rsgain`, with album gain removed so every song plays at the
+  same loudness on shuffle. Tags only; the audio is never re-encoded. Needs `rsgain`.
+- `mt covers` searches SoundCloud when no YouTube result matches well enough, and `--url` takes SoundCloud links.
+- `mt lyrics --transcribe` (experimental): when no lyrics are found, transcribe the song locally with Whisper
+  (`mlx`, `faster`, `openai` or `cli` backend), optionally after isolating the vocals with Demucs
+  (`--separate-vocals`). The results are labelled experimental.
+- Better matching: lyric lookups try a title's parenthetical subtitle as well
+  (`체포하겠어 (You're Under Arrest)`), and `identify` recognises music-video uploads ("Official MV",
+  "Clip officiel") and no longer repeats the artist in the proposed filename.
+
 ## Fixed: more from a second pass over `mt`
 
 - `"8 Graves - RIP"` is read as the artist 8 Graves, not track 8 by Graves. Two digits are still a track number.

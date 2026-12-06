@@ -2,7 +2,7 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset=".github/assets/banner-dark.svg">
-    <img src=".github/assets/banner-light.svg" alt="music-tools: A CLI for cleaning up a local music library: missing art, lyrics, wrong tags and duplicates. Every tool previews first." width="100%">
+    <img src=".github/assets/banner-light.svg" alt="music-tools: A CLI for cleaning up a local music library: art, lyrics, tags, duplicates, mix chapters and loudness. Every tool previews first." width="100%">
   </picture>
 </p>
 <!-- /datasheet:banner -->
@@ -26,7 +26,7 @@ Works on macOS, Linux and Windows 10/11.
 | Characteristic | Detail |
 | --- | --- |
 | **Run** | `mt` opens a menu; `mt auto` looks at your library and asks what to do |
-| **Tools** | `covers`, `artists`, `lyrics`, `fix`, `identify`, `dupes`, `tidy`, `organize` and `check` |
+| **Tools** | `covers`, `artists`, `lyrics`, `fix`, `identify`, `dupes`, `tidy`, `organize`, `chapters`, `normalize` and `check` |
 | **Safety** | Every tool previews first; `mt undo` reverses the last tidy and `mt identify --undo` the last identify run |
 | **Config** | One `config.toml` holds the music folder and every setting; command-line flags always override it |
 | **Requires** | Python 3.11 or newer, yt-dlp and the packages in `requirements.txt`, installed by `setup.sh` or `setup.bat` |
@@ -57,6 +57,8 @@ With the alias from the Quick start in place, type these from anywhere.
 | `mt identify` (or `mt shazam`) | identifies unknown or misnamed songs via Shazam acoustic fingerprinting (previews first; add `--apply`) |
 | `mt fix-names` | fixes messy, unformatted, or misnamed filenames via Shazam (previews first; add `--apply`) |
 | `mt lyrics` / `mt covers` / `mt artists` | find lyrics / add album art / find artist pictures |
+| `mt chapters` | turns a long mix's YouTube chapters or tracklist into a clickable `.lrc`, so you can jump to any track in it |
+| `mt normalize` | evens out loudness song by song with ReplayGain tags; the audio itself is never re-encoded (needs `rsgain`) |
 | `mt check` | one-screen health check |
 | `mt help COMMAND` | every option of one command |
 
@@ -87,7 +89,9 @@ mt identify --only-misnamed --apply
 | --- | --- | --- |
 | `fix_album_art.py` | `mt covers` | Finds songs with no embedded cover art and adds the matching YouTube thumbnail |
 | `find_artist_art.py` | `mt artists` | Finds a picture for every artist (Deezer, with a YouTube fallback) and saves it as `<Artist>.jpg`, or `Artist/artist.jpg` |
-| `find_lyrics.py` | `mt lyrics` | Finds lyrics (lrclib.net) and saves original + romanization + English next to each song |
+| `find_lyrics.py` | `mt lyrics` | Finds lyrics (lrclib.net) and saves original + romanization + English next to each song; `--transcribe` falls back to local Whisper (`whisper_lyrics.py`, experimental) |
+| `mix_chapters.py` | `mt chapters` | Turns a long mix's YouTube chapters (or the tracklist in its description) into a synced `.lrc` and an `.html` tracklist |
+| `normalize_audio.py` | `mt normalize` | Writes per-track ReplayGain 2.0 tags with `rsgain` and strips album gain, so every song plays at the same loudness |
 | `fix_misidentified_tags.py` | `mt fix` | Fixes songs that MusicBrainz Picard tagged as the wrong album track, rebuilding tags from the filename |
 | `find_duplicates.py` | `mt dupes` | Reports songs that are probably the same recording saved twice and marks the best copy; on request removes the lower-quality copies and fixes the kept songs' albums (`--delete`), or only the loose copies that also sit in an album (`--delete-strays`); previews first |
 | `identify_music.py` | `mt identify` | Identifies unknown or misnamed audio files using Shazam acoustic fingerprinting with duration guardrails |
@@ -111,6 +115,12 @@ mt identify --only-misnamed --apply
 - Optional, for lyrics romanization: `cutlet` + `unidic-lite` (Japanese, about 250 MB), `pypinyin`
   (Chinese) and `korean-romanizer` (Korean). Without them that column is left out (and the tool says so);
   Korean falls back to a smaller built-in table. Russian needs no package.
+- Optional, for `mt normalize`: [rsgain](https://github.com/complexlogic/rsgain) on your `PATH`
+  (`brew install rsgain` on macOS; packages and Windows builds are on its releases page). The command stops
+  with that hint if it is missing.
+- Optional, for `mt lyrics --transcribe` (experimental): one local Whisper backend: `mlx-whisper` (Apple
+  Silicon), `faster-whisper`, `openai-whisper`, or a `whisper-cli` / whisper.cpp binary. `demucs` as well if
+  you want `--separate-vocals`. None of these are in `requirements.txt`.
 
 ## Setup
 
@@ -281,6 +291,9 @@ For each song without art it tries, in order:
 2. A YouTube video ID already in the file: `[dQw4w9WgXcQ]` in the filename, or
    a YouTube link in the comment/description tags
 3. A YouTube search for the artist + title (or the filename)
+4. A SoundCloud search, when no YouTube result matched well enough (SoundCloud-only producers often aren't on YouTube)
+
+`--url` also takes a SoundCloud link or a direct image link, not only a YouTube one.
 
 A search result is used automatically only when its title has exactly the same
 words as the song name (`min_match = 1.0`). Otherwise, once all searches are
@@ -420,6 +433,15 @@ folder name as the artist. When lrclib answers "busy" (HTTP 429), every lookup w
 pace slows until it stops, so a big run takes longer instead of losing songs. A song it didn't
 find is not asked about again for 30 days, unless you pass `--recheck`.
 
+**Experimental: transcribe what nobody has written down.** With `--transcribe`, a song that has no lyrics on
+disk or on lrclib.net is transcribed on your own machine by Whisper (`--transcribe-only` skips lrclib.net
+altogether). The backend is picked automatically, in the order `mlx` (fastest on Apple Silicon), `faster`,
+`openai` and `cli`; `--whisper-backend` forces one, `--whisper-model` picks the model (default
+`large-v3-turbo`) and `--whisper-language ja` skips the language guess. `--separate-vocals` isolates the vocals
+with Demucs first, which is slower but much better on dense mixes. Singing over music is hard to transcribe:
+expect misheard words, missing choruses and some timing drift, which is why these lyrics are labelled
+experimental in the `.lrc` header and on the `.html` page.
+
 ```bash
 mt lyrics --dry-run --limit 10               # trial run on 10 songs: nothing is written
 mt lyrics                                    # lyrics folders from the config
@@ -435,6 +457,8 @@ mt lyrics --no-translate                     # original + romanization only
 mt lyrics --no-romanized                     # leave already-romanized lyrics alone
 mt lyrics --recheck                          # look again for songs not found before
 mt lyrics --report missing.txt               # save the not-found/failed list (path + reason) as a text file
+mt lyrics --transcribe                       # [experimental] local Whisper when no lyrics are found
+mt lyrics "song.flac" --transcribe-only --separate-vocals --whisper-language ko
 mt set lyrics.translators "google,mymemory"  # which services to try, in order
 ```
 
@@ -763,6 +787,46 @@ de-duplicated files (junk files it deleted can't come back, they were junk). `--
 files into `lyrics.backup_dir` (mirroring the library, the layout `mt lyrics --restore-lrc` already
 reads), so set that first with `mt set lyrics.backup_dir "/some/folder/outside/the/library"`.
 
+## mix_chapters.py  (`mt chapters`)
+
+A two-hour DJ set is one file, so a music player can't skip to the track you liked. This finds the set's
+YouTube video (from the ID in the filename or tags, a search, or `--url`), takes its chapters, or failing that
+the timestamped tracklist in its description (at least two timestamps, so "skip to 1:20" doesn't count),
+and saves them next to the file:
+
+| File | What it is |
+| --- | --- |
+| `<mix>.lrc` | One synced line per track. In a player's lyrics view, click a line to jump to that track |
+| `<mix>.html` | The tracklist as a page (`--no-html` skips it) |
+
+Scanning a folder only picks up files of at least 10 minutes (`--min-duration` in seconds). Existing
+`.lrc`/`.html` files are left alone unless you pass `--force`; `--embed` also writes the chapter list into
+the file's `LYRICS` tag.
+
+```bash
+mt chapters --dry-run                         # preview the chapters it finds, write nothing
+mt chapters                                   # every mix of 10 minutes or more in the music folder
+mt chapters "Boiler Room.flac" --url https://youtu.be/VIDEO_ID   # this mix, this video's chapters
+mt chapters --embed                           # also put the chapters in the LYRICS tag
+```
+
+## normalize_audio.py  (`mt normalize`)
+
+Evens out loudness **per track**, ignoring albums, so a quiet ballad and a loud single play at the same
+perceived volume on shuffle. It writes ReplayGain 2.0 (EBU R128) tags with `rsgain` and removes album gain
+tags, so players can't fall back to album mode. Only tags change: FLAC, Opus and MP3 audio is never
+re-encoded. Songs that already have track gain are skipped unless you pass `--force`.
+
+```bash
+mt normalize --dry-run                        # measure loudness, write nothing
+mt normalize                                  # every song in the music folder
+mt normalize "YouTube" --target-lufs -16      # one folder, a louder target (-30 to -5 LUFS, default -18)
+mt normalize --remove                         # strip all ReplayGain tags again
+```
+
+Your player has to honour ReplayGain tags (foobar2000, MusicBee, Navidrome and VLC do); Apple Music ignores
+them and uses its own Sound Check.
+
 ## Absolute maximum ratings
 
 | Parameter | Limit |
@@ -772,6 +836,8 @@ reads), so set that first with `mt set lyrics.backup_dir "/some/folder/outside/t
 | Deezer lookups | about 8 searches a second (the tool stays under Deezer's 50 per 5 seconds), so more than about 8 workers stops helping |
 | YouTube lookups | about 3 searches a second |
 | Identify guards | 6 s length difference, 0.8 confidence (both configurable) |
+| `mt normalize` target | -30 to -5 LUFS, default -18 |
+| `mt chapters` folder scan | files of 10 minutes or more (`--min-duration`) |
 | Windows paths | 260 characters unless long paths are switched on |
 | Japanese romanization | about 250 MB for `cutlet` and `unidic-lite`, optional |
 | Files changed without `--apply` or a confirmation | 0 |
@@ -781,6 +847,8 @@ reads), so set that first with `mt set lyrics.backup_dir "/some/folder/outside/t
 * Without the optional romanization packages the lyrics romanization column is left out (the tool says so); Korean falls back to a smaller built-in table.
 * `--convert-webm` moves the original `.webm` to the Trash on macOS only; elsewhere it keeps it.
 * Tab-completing a path in the menu needs Python's `readline`, so it works on macOS and Linux but not on Windows.
+* `mt lyrics --transcribe` is experimental: Whisper mishears sung words, drops choruses and drifts in timing, more so without `--separate-vocals`.
+* `mt chapters` only knows what YouTube knows: a mix without chapters or a timestamped tracklist in its description is reported as failed.
 * Shazam can be wrong or have no match for rare tracks: that is what the preview, the two guards and `mt identify --undo` are for.
 * The older command names (`all`, `art`, `tags`, `stats`, `duplicates`, `layout`) still work, and small slips are forgiven (`mt --clean`, `--dryrun`, `-n`).
 
